@@ -17,6 +17,7 @@
 | 7 | Switchable texture pack (original / Minecraft from the user's own game files), icon anchors | done; vanilla verified on phone, car and desktop renders |
 | 12 | Tag-driven GitHub releases, in-app updater, saved-place backup, debug-gated LeakCanary, on-device Minecraft texture importer, Android Auto `NAVIGATION` category | done |
 | 13 | Toggleable Navigation architecture: Off / Standalone (OSRM) / Google Maps Assisted (live notification mirror, Share-to-MineMaps, optional Google Places + Traffic Routes API key) | done |
+| 14 | Road-following driving arrow, heading and follow-camera on phone and Android Auto | done |
 
 ## Resuming work
 
@@ -47,12 +48,22 @@
 - `:app:testDebugUnitTest`: 76 tests, 0 failures (Photon & Google Places parsing and name latinising, search flow and merge rules, rotation gesture and camera bearing, label-name settings, saved-place codec and backup import/export, update semver/JSON/policy/checksum parsing, `geo:` & shared Google Maps URL/text parsing, Google Maps notification mirror parsing, stable-area math, car `NavScreen`/`MapScreen` with Robolectric, car host allowlist).
 - `:app:lintRelease`: 0 errors, 17 warnings, none in the Security category.
 
-### Current verified test counts (Linux, 2026-11-25)
+### Previous verified test counts (Linux, 2026-11-25)
 
 - `:mapengine:test`: 157 tests (19 suites), 0 failures, 2 skipped (`MinecraftImporterTest` golden test and `TexturePackTest` bundled-vanilla test when local `client-26.3.jar` / bundled vanilla pack are absent).
 - `:app:testDebugUnitTest`: 124 tests (20 suites), 0 failures, 0 skipped.
 - `:app:lintRelease`: 0 errors, 21 warnings (plus 2 `AutoboxingStateCreation` notes), none in the Security category.
 - `tools/ci/test-verify-apk.sh`: 45 passed, 0 failed.
+
+### Driving arrow verification (Linux, 2026-12-01)
+
+- `:mapengine:test`: 198 tests, 0 failures, 2 optional local-asset tests skipped.
+- `:app:testDebugUnitTest`: 235 tests, 0 failures, including 82 GPS replay tests.
+- Debug and release APKs assembled; release lint reported 0 errors and 23 warnings.
+- Replayed a 1 Hz curved drive in Paris on an API 37 phone emulator and Android Auto 17.6 with the
+  720p Desktop Head Unit in split screen. Verified free driving and an active OSRM route on both
+  displays; the free-drive replay also included a large location jump and stationary jitter.
+  Recordings: `/tmp/mm/glide/final-{free,route}-{phone,dhu}.mp4`. No physical vehicle was used.
 
 ## Stability campaign (emulator + DHU)
 

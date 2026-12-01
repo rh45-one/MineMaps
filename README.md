@@ -29,6 +29,7 @@ Roads, buildings, parks, forests, rivers, and landmarks from around the world ar
 
 - **Explore the real world in blocks** — Pan, pinch to zoom from a world overview down to individual street blocks, and twist with two fingers to rotate the map (tap the compass to face north again).
 - **Use it in your car with Android Auto** — MineMaps sits in Android Auto's main map slot just like Google Maps or Waze: use it **full screen** or **side-by-side** with your music and media apps.
+- **Smooth driving arrow** — On your phone and in Android Auto, the arrow glides along the active route or a matching mapped road between GPS fixes. Off-road, it glides directly to the new fix. The camera moves with the arrow in follow mode, and the arrow holds steady when stopped.
 - **Three navigation modes (Settings → Navigation & Driving):**
   1. **Standalone (OpenStreetMap / OSRM):** Tap **Navigate** on any place to draw a pixel-art route line across the block map with live turn banners, distance, and ETA — completely free with no API keys.
   2. **Google Maps Assisted:** Mirror live turn-by-turn notifications from the Google Maps app running on your phone, share places directly from Google Maps into MineMaps, or optionally paste your own Google Maps API key to enable Google Places business search and live traffic-coloured routes (green / amber / red).
