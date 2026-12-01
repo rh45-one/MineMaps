@@ -367,11 +367,14 @@ class E2ePairwiseAndScenariosTest {
             car.stepFrames(5)
 
             // 1.5 km tunnel exit teleport
+            val carDrawsBeforeSnap = car.surface.frames.size
             phone.injectGps(exit.lat, exit.lng, 0f, 12f)
-            val pSnap = phone.stepFrames(3)
-            val cSnap = car.stepFrames(3)
+            // Both surfaces draw on the same looper; advancing the phone also draws the car's snap frame.
+            val pSnap = phone.stepFrames(2)
+            assertTrue(car.surface.frames.size > carDrawsBeforeSnap, "P07 Car emitted no snap frame")
+            val cSnap = assertNotNull(car.lastFrame(), "P07 Car snap frame could not be reconstructed")
             assertTrue(E2eGeo.metersBetween(exit.lat, exit.lng, pSnap[1].arrowLat, pSnap[1].arrowLon) <= 3.0, "P07 Phone failed <=2 frame snap")
-            assertTrue(cSnap.isNotEmpty() && E2eGeo.metersBetween(exit.lat, exit.lng, cSnap.last().arrowLat, cSnap.last().arrowLon) <= 3.0, "P07 Car failed <=2 frame snap")
+            assertTrue(E2eGeo.metersBetween(exit.lat, exit.lng, cSnap.arrowLat, cSnap.arrowLon) <= 3.0, "P07 Car failed <=2 frame snap")
             assertEquals(0, navInvalidates - navBefore, "P07 NavScreen emitted bursts on tunnel exit")
         } finally {
             navCtrl.moveToState(Lifecycle.State.DESTROYED)
