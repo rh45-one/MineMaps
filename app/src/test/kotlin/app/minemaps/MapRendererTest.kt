@@ -49,6 +49,10 @@ class MapRendererTest {
             drawnBounds.add(RectF(dst))
         }
 
+        override fun drawBitmap(bitmap: Bitmap, src: Rect?, dst: RectF, paint: Paint?) {
+            drawnBounds.add(RectF(dst))
+        }
+
         @Deprecated("Deprecated in Java")
         override fun drawBitmap(bitmap: Bitmap, left: Float, top: Float, paint: Paint?) {
             super.drawBitmap(bitmap, left, top, paint)

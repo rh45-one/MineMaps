@@ -13,6 +13,7 @@ import app.minemaps.engine.data.MapTileProvider
 import app.minemaps.engine.geo.AngleMath
 import app.minemaps.engine.geo.LatLng
 import app.minemaps.engine.geo.Mercator
+import app.minemaps.engine.geo.PointD
 import app.minemaps.engine.geo.TileKey
 import app.minemaps.engine.geo.Viewport
 import app.minemaps.engine.inspect.InspectResult
@@ -48,6 +49,7 @@ import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.round
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -256,6 +258,13 @@ class MapRenderer(
         return p.x.toFloat() to p.y.toFloat()
     }
 
+    private fun overlayPosition(viewport: Viewport, lat: Double, lon: Double): PointD {
+        val wx = Mercator.lonToX(lon)
+        // The visible copy of the marker must follow the wrapped tiles across the date line.
+        val pt = viewport.worldToScreen(wx + round(viewport.centerX - wx), Mercator.latToY(lat))
+        return viewport.projectTilt(pt.x, pt.y)
+    }
+
     private fun onTile(key: TileKey, night: Boolean, argb: IntArray, gen: Int) {
         if (gen != generation) return
         val bmp = try {
@@ -314,6 +323,10 @@ class MapRenderer(
 
     @Volatile
     private var cameraFlashJob: Job? = null
+
+    @Volatile
+    internal var labelLayoutCount: Int = 0
+        private set
 
     internal fun pendingTileCount(): Int = provider.pendingCount()
 
@@ -509,6 +522,7 @@ class MapRenderer(
                 visRight = viewport.visRight + m, visBottom = viewport.visBottom + m,
                 tiltDensity = viewport.tiltDensity,
             )
+            labelLayoutCount++
             layout = LabelLayout.layout(
                 labels, pois, expanded, measure, profile, 16f * iconFactor,
                 bookmarkObstacles(expanded, bookmarks, viewport.zoom),
@@ -649,6 +663,7 @@ class MapRenderer(
         isAntiAlias = true
     }
     private val oval = android.graphics.RectF()
+    private val bookmarkDst = android.graphics.RectF()
 
     private fun resolveIcon(name: String): String = if (atlas.icon(name) != null) name else "pin"
 
@@ -668,14 +683,12 @@ class MapRenderer(
         val pad = 4f * density
         val out = ArrayList<Obstacle>(2)
         o.player?.let { p ->
-            val raw = expanded.worldToScreen(Mercator.lonToX(p.lon), Mercator.latToY(p.lat))
-            val pt = expanded.projectTilt(raw.x, raw.y)
+            val pt = overlayPosition(expanded, p.lat, p.lon)
             val half = size / 2 + pad
             out.add(Obstacle(pt.x.toFloat() - half, pt.y.toFloat() - half, pt.x.toFloat() + half, pt.y.toFloat() + half))
         }
         o.searchPin?.let { p ->
-            val raw = expanded.worldToScreen(Mercator.lonToX(p.lng), Mercator.latToY(p.lat))
-            val pt = expanded.projectTilt(raw.x, raw.y)
+            val pt = overlayPosition(expanded, p.lat, p.lng)
             val r = FloatArray(4)
             bookmarkRect("pin", pt.x.toFloat(), pt.y.toFloat(), size, r)
             out.add(Obstacle(r[0] - pad, r[1] - pad, r[2] + pad, r[3] + pad))
@@ -688,8 +701,7 @@ class MapRenderer(
         val out = ArrayList<Obstacle>(bookmarks.size * 2)
         val r = FloatArray(4)
         for (b in bookmarks) {
-            val raw = expanded.worldToScreen(Mercator.lonToX(b.lon), Mercator.latToY(b.lat))
-            val pt = expanded.projectTilt(raw.x, raw.y)
+            val pt = overlayPosition(expanded, b.lat, b.lon)
             val x = pt.x.toFloat()
             val y = pt.y.toFloat()
             bookmarkRect(b.icon, x, y, size, r)
@@ -706,8 +718,9 @@ class MapRenderer(
         val size = 16f * iconFactor
         val r = FloatArray(4)
         for (b in bookmarks) {
-            val pt = viewport.worldToScreen(Mercator.lonToX(b.lon), Mercator.latToY(b.lat))
-            val (x, y) = projectScreen(viewport, pt.x.toFloat(), pt.y.toFloat())
+            val pt = overlayPosition(viewport, b.lat, b.lon)
+            val x = pt.x.toFloat()
+            val y = pt.y.toFloat()
             bookmarkRect(b.icon, x, y, size, r)
             val hasName = viewport.zoom >= nameMinZoom && b.name.isNotBlank()
             val left: Float
@@ -728,8 +741,8 @@ class MapRenderer(
             val baseY = if (atlas.anchor(resolveIcon(b.icon)) != Anchor(8, 8)) y else r[3] - size * 0.12f
             oval.set(x - size * 0.34f, baseY - size * 0.07f, x + size * 0.34f, baseY + size * 0.09f)
             canvas.drawOval(oval, shadowPaint)
-            dst.set(r[0].roundToInt(), r[1].roundToInt(), r[2].roundToInt(), r[3].roundToInt())
-            canvas.drawBitmap(bmp, null, dst, iconPaint)
+            bookmarkDst.set(r[0], r[1], r[2], r[3])
+            canvas.drawBitmap(bmp, null, bookmarkDst, iconPaint)
             if (hasName) {
                 val bm = labelBitmap(b.name, LabelKind.POI_NAME)
                 canvas.drawBitmap(bm, x - bm.width / 2f, r[3] + LabelLayout.NAME_GAP - LABEL_PAD, labelPaint.apply { isFilterBitmap = false })
@@ -740,8 +753,9 @@ class MapRenderer(
     private fun drawOverlays(canvas: Canvas, viewport: Viewport, overlays: MapOverlays) {
         val size = 16f * iconFactor
         overlays.player?.let { p ->
-            val pt = viewport.worldToScreen(Mercator.lonToX(p.lon), Mercator.latToY(p.lat))
-            val (px, py) = projectScreen(viewport, pt.x.toFloat(), pt.y.toFloat())
+            val pt = overlayPosition(viewport, p.lat, p.lon)
+            val px = pt.x.toFloat()
+            val py = pt.y.toFloat()
             val mpp = Mercator.EARTH_CIRCUMFERENCE_M * cos(Math.toRadians(p.lat)) / viewport.worldSizePx
             val radius = (p.accuracyM / mpp).toFloat()
             if (radius > 6f * density) {
@@ -758,14 +772,16 @@ class MapRenderer(
         }
         overlays.searchPin?.let { drawPin(canvas, viewport, it.lat, it.lng, size) }
         overlays.player?.let { p ->
-            val pt = viewport.worldToScreen(Mercator.lonToX(p.lon), Mercator.latToY(p.lat))
-            val (px, py) = projectScreen(viewport, pt.x.toFloat(), pt.y.toFloat())
+            val pt = overlayPosition(viewport, p.lat, p.lon)
+            val px = pt.x.toFloat()
+            val py = pt.y.toFloat()
             iconBitmap("player")?.let { bmp ->
                 canvas.save()
+                canvas.translate(px, py)
                 val deg = (if (p.bearingDeg.isFinite()) p.bearingDeg else 0f) - viewport.bearingDeg.toFloat()
-                if (deg.isFinite() && deg != 0f) canvas.rotate(deg, px, py)
-                val half = size / 2
-                dst.set((px - half).roundToInt(), (py - half).roundToInt(), (px + half).roundToInt(), (py + half).roundToInt())
+                if (deg.isFinite() && deg != 0f) canvas.rotate(deg)
+                val half = 8 * iconFactor
+                dst.set(-half, -half, half, half)
                 canvas.drawBitmap(bmp, null, dst, iconPaint)
                 canvas.restore()
             }
@@ -781,8 +797,9 @@ class MapRenderer(
     }
 
     private fun drawPin(canvas: Canvas, viewport: Viewport, lat: Double, lon: Double, size: Float) {
-        val pt = viewport.worldToScreen(Mercator.lonToX(lon), Mercator.latToY(lat))
-        val (x, y) = projectScreen(viewport, pt.x.toFloat(), pt.y.toFloat())
+        val pt = overlayPosition(viewport, lat, lon)
+        val x = pt.x.toFloat()
+        val y = pt.y.toFloat()
         val r = FloatArray(4)
         bookmarkRect("pin", x, y, size, r)
         if (r[2] < viewport.visLeft || r[0] > viewport.visRight || r[3] < viewport.visTop || r[1] > viewport.visBottom) return

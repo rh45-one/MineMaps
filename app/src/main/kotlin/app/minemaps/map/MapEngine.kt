@@ -48,17 +48,28 @@ class MapEngine(context: Context, val client: OkHttpClient, placeIndex: PlaceInd
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TileKey, Long>?) = size > 64
     }
 
-    /** Reuse the normal tile pipeline even when the viewport isn't over the player. */
-    internal fun ensureRoadTile(wx: Double, wy: Double) {
-        if (!wx.isFinite() || !wy.isFinite()) return
-        val z = minOf(RoadNetworkCache.DEFAULT_MAX_ZOOM, repository.maxZoom)
+    internal var roadWarmClockMs: () -> Long = SystemClock::elapsedRealtime
+
+    private fun roadTileKey(wx: Double, wy: Double): TileKey? {
+        if (!wx.isFinite() || !wy.isFinite()) return null
+        val z = repository.maxZoom.coerceIn(0, RoadNetworkCache.DEFAULT_MAX_ZOOM)
         val side = 1 shl z
         val x = ((wx - floor(wx)) * side).toInt().coerceIn(0, side - 1)
-        val y = (wy * side).toInt().coerceIn(0, side - 1)
-        val key = TileKey(z, x, y)
+        val y = (wy.coerceIn(0.0, 1.0) * side).toInt().coerceIn(0, side - 1)
+        return TileKey(z, x, y)
+    }
+
+    /** Reuse the normal tile pipeline even when the viewport isn't over the player. */
+    internal fun ensureRoadTile(wx: Double, wy: Double) {
+        val key = roadTileKey(wx, wy) ?: return
+        if (roadCache.hasTile(key)) return
+        repository.peek(key)?.let {
+            roadCache.onTileDecoded(key, it)
+            return
+        }
         synchronized(warmingRoadTiles) {
             if (roadCache.hasTile(key) || warmingRoadTiles.size >= MAX_ROAD_REQUESTS ||
-                SystemClock.elapsedRealtime() < (roadRetryAt[key] ?: 0L) || !warmingRoadTiles.add(key)
+                roadWarmClockMs() < (roadRetryAt[key] ?: 0L) || !warmingRoadTiles.add(key)
             ) return
         }
         roadScope.launch {
@@ -68,14 +79,34 @@ class MapEngine(context: Context, val client: OkHttpClient, placeIndex: PlaceInd
                 if (!roadCache.hasTile(key)) roadCache.onTileDecoded(key, tile)
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e !is Exception && e !is OutOfMemoryError) throw e
                 synchronized(warmingRoadTiles) {
-                    roadRetryAt[key] = SystemClock.elapsedRealtime() + ROAD_RETRY_MS
+                    roadRetryAt[key] = roadWarmClockMs() + ROAD_RETRY_MS
                 }
                 if (e !is IOException) Log.w("MineMaps", "Road tile could not be indexed", e)
             } finally {
                 synchronized(warmingRoadTiles) { warmingRoadTiles.remove(key) }
             }
+        }
+    }
+
+    /** Awaits decoding and road extraction for the road tile covering world coordinate `(wx, wy)`. */
+    internal suspend fun warmRoadsAt(wx: Double, wy: Double) {
+        val key = roadTileKey(wx, wy) ?: return
+        if (roadCache.hasTile(key)) return
+        repository.peek(key)?.let {
+            roadCache.onTileDecoded(key, it)
+            return
+        }
+        try {
+            val tile = repository.get(key)
+            if (!roadCache.hasTile(key)) roadCache.onTileDecoded(key, tile)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (e !is Exception && e !is OutOfMemoryError) throw e
+            if (e !is IOException) Log.w("MineMaps", "Road tile could not be indexed", e)
         }
     }
 
