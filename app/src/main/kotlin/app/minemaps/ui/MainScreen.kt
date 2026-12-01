@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -47,7 +48,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -72,6 +72,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import app.minemaps.AppContainer
 import app.minemaps.data.Camera
 import app.minemaps.data.LabelNames
@@ -120,16 +121,18 @@ import app.minemaps.engine.art.TexturePack
 import app.minemaps.engine.geo.Mercator
 import app.minemaps.engine.geo.Viewport
 import app.minemaps.engine.layout.RenderProfile
+import app.minemaps.engine.routing.RouteTracker
 import app.minemaps.location.LocationStatus
 import app.minemaps.map.MapEngine
 import app.minemaps.map.Bookmark
 import app.minemaps.map.MapOverlays
 import app.minemaps.map.MapRenderer
 import app.minemaps.map.MapView
-import app.minemaps.map.PlayerMarker
 import app.minemaps.search.SearchResult
 import app.minemaps.search.SearchState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -248,7 +251,7 @@ private fun MainContent(vm: MainViewModel, container: AppContainer, engine: MapE
         }
     }
     Box(Modifier.fillMaxSize()) {
-        MapScreen(vm, container, engine, initial, settings, dark, mapController)
+        MapScreen(vm, container, engine, initial, settings, dark, mapController, isMapVisible = screen == Screen.MAP)
         when (screen) {
             Screen.MAP -> {}
             Screen.SAVED -> SavedPlacesScreen(
@@ -258,7 +261,6 @@ private fun MainContent(vm: MainViewModel, container: AppContainer, engine: MapE
                 onBack = { vm.screen.value = Screen.MAP },
                 onOpen = { p ->
                     vm.screen.value = Screen.MAP
-                    vm.following.value = false
                     vm.showSaved(p)
                     vm.requestFlyTo(Camera(p.lat, p.lon, 17.0))
                 },
@@ -359,9 +361,8 @@ private fun MainContent(vm: MainViewModel, container: AppContainer, engine: MapE
 
 private fun nearPin(vp: Viewport, lat: Double, lon: Double, sx: Float, sy: Float, density: Float): Boolean {
     val pt = vp.worldToScreen(Mercator.lonToX(lon), Mercator.latToY(lat))
-    val x = pt.x
-    val y = pt.y - 16 * density
-    return Math.hypot(x - sx, y - sy) <= 28 * density
+    val projected = vp.projectTilt(pt.x, pt.y)
+    return Math.hypot(projected.x - sx, projected.y - 16 * density - sy) <= 28 * density
 }
 
 @Composable
@@ -373,12 +374,13 @@ private fun MapScreen(
     settings: Settings,
     dark: Boolean,
     controller: MapController,
+    isMapVisible: Boolean,
 ) {
     val context = LocalContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current.density
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
-    val bearingState = vm.bearing.collectAsState()
+    val bearingState = vm.bearing.collectAsStateWithLifecycle()
     var confirmDelete by rememberSaveable { mutableStateOf<String?>(null) }
     var creditShown by rememberSaveable { mutableStateOf(true) }
     var creditTick by remember { mutableIntStateOf(0) }
@@ -397,7 +399,6 @@ private fun MapScreen(
 
     val saved by vm.savedPlaces.collectAsStateWithLifecycle()
     val loc by vm.locationState.collectAsStateWithLifecycle()
-    val deviceHeading by container.location.headingDeg.collectAsStateWithLifecycle()
     val following by vm.following.collectAsStateWithLifecycle()
     val pending by vm.pendingFlyZoom.collectAsStateWithLifecycle()
     val card by vm.card.collectAsStateWithLifecycle()
@@ -432,11 +433,30 @@ private fun MapScreen(
     }
     LaunchedEffect(settings.permissionAsked) { recomputePermission() }
     val lifecycleOwner = LocalLifecycleOwner.current
+    var resumed by remember(lifecycleOwner) { mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    val mapVisible by rememberUpdatedState(isMapVisible)
+    val currentLocStatus by rememberUpdatedState(loc.status)
     DisposableEffect(lifecycleOwner) {
-        val obs = LifecycleEventObserver { _, e ->
-            if (e == Lifecycle.Event.ON_RESUME) {
-                recomputePermission()
-                if (granted) container.location.refresh()
+        val obs = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    resumed = true
+                    val wasGranted = granted
+                    recomputePermission()
+                    if (granted) {
+                        if (!wasGranted || currentLocStatus == LocationStatus.NO_PERMISSION || currentLocStatus == LocationStatus.DISABLED) {
+                            container.location.refresh()
+                        }
+                    } else {
+                        controller.view?.clearLocation()
+                    }
+                    controller.view?.setPaused(!mapVisible)
+                }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    resumed = false
+                    controller.view?.setPaused(true)
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
@@ -456,51 +476,76 @@ private fun MapScreen(
     LaunchedEffect(settings.showStreetNames) { renderer.showStreetNames = settings.showStreetNames }
 
     val player = loc.location
-    val effectiveHeading = remember(player, deviceHeading) {
-        when {
-            player != null && player.hasSpeed() && player.speed > 2.5f && player.hasBearing() -> player.bearing
-            deviceHeading != null -> deviceHeading!!
-            player != null && player.hasBearing() -> player.bearing
-            else -> 0f
+    val hasPermission = granted && loc.status != LocationStatus.NO_PERMISSION
+    val inNavView = activePlan != null || navBanner != null || (player != null && player.hasSpeed() && player.speed >= 2.5f)
+    val mapPaused = !resumed || !isMapVisible
+    val mapView = controller.view
+    LaunchedEffect(mapView, lifecycleOwner, isMapVisible) {
+        val view = mapView ?: return@LaunchedEffect
+        if (!isMapVisible) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            container.location.headingDeg.collect(view::updateDeviceHeading)
         }
     }
-    val inNavView = activePlan != null || navBanner != null || (player != null && player.hasSpeed() && player.speed >= 2.5f)
-    var detectedRoadClass by remember { mutableStateOf<String?>(null) }
-    var lastRoadProbeMs by remember { mutableStateOf(0L) }
-    var lastManualRecenterMs by remember { mutableStateOf(0L) }
-    val mapView = controller.view
-    LaunchedEffect(player, following, pending, settings.dynamicDrivingZoom, inNavView, effectiveHeading, mapView) {
-        val l = player ?: return@LaunchedEffect
+    LaunchedEffect(activePlan, mapView) { mapView?.setRoutePlan(activePlan) }
+    LaunchedEffect(player, hasPermission, mapView) {
         val view = mapView ?: return@LaunchedEffect
-        if (!following) return@LaunchedEffect
-        val z = pending
-        if (z != null) {
-            vm.pendingFlyZoom.value = null
-            view.follow(l.latitude, l.longitude, navMode = inNavView, headingDeg = effectiveHeading, targetZoom = z)
+        if (!hasPermission || player == null) {
+            view.clearLocation()
             return@LaunchedEffect
         }
-        val now = System.currentTimeMillis()
-        var targetZ: Double? = null
-        if (settings.dynamicDrivingZoom && l.hasSpeed() && l.speed >= 1.5f && now - lastManualRecenterMs > 12_000L) {
-            if (now - lastRoadProbeMs > 5_000L) {
-                lastRoadProbeMs = now
-                val wx = Mercator.lonToX(l.longitude)
-                val wy = Mercator.latToY(l.latitude)
-                val hit = runCatching { renderer.inspect(wx - Math.floor(wx), wy, 17.0) }.getOrNull()
-                detectedRoadClass = hit?.roadClass
-            }
-            val dynZ = app.minemaps.engine.routing.RouteTracker.targetDrivingZoom(l.speed, detectedRoadClass)
-            if (dynZ != null && kotlin.math.abs(view.zoom - dynZ) >= 0.35) {
-                targetZ = dynZ
+        view.updateLocation(
+            player.latitude, player.longitude,
+            accuracyM = if (player.hasAccuracy()) player.accuracy else 20f,
+            bearingDeg = player.bearing.takeIf { player.hasBearing() },
+            speedMps = player.speed.takeIf { player.hasSpeed() },
+            timestampMs = player.elapsedRealtimeNanos / 1_000_000L,
+            routePlan = activePlan,
+        )
+    }
+    val hasFix = player != null && hasPermission
+    LaunchedEffect(following, inNavView, pending, hasFix, mapView) {
+        val view = mapView ?: return@LaunchedEffect
+        val zoom = pending.takeIf { following && hasFix }
+        view.setFollowConfig(following, inNavView, zoom)
+        if (zoom != null) vm.pendingFlyZoom.compareAndSet(zoom, null)
+    }
+
+    var lastManualRecenterMs by remember { mutableStateOf<Long?>(null) }
+    var lastRoadProbeMs by remember { mutableStateOf<Long?>(null) }
+    var detectedRoadClass by remember { mutableStateOf<String?>(null) }
+    var roadProbe by remember { mutableStateOf<Job?>(null) }
+    LaunchedEffect(mapPaused, following, hasFix, settings.dynamicDrivingZoom) {
+        if (mapPaused || !following || !hasFix || !settings.dynamicDrivingZoom) roadProbe?.cancel()
+    }
+    LaunchedEffect(player, following, inNavView, hasPermission, pending, detectedRoadClass, settings.dynamicDrivingZoom, mapPaused, mapView) {
+        val view = mapView ?: return@LaunchedEffect
+        if (mapPaused || !following || !hasPermission || pending != null || !settings.dynamicDrivingZoom ||
+            player == null || !player.hasSpeed() || player.speed < 1.5f
+        ) return@LaunchedEffect
+        val now = SystemClock.elapsedRealtime()
+        if (lastManualRecenterMs?.let { now - it < 12_000L } == true) return@LaunchedEffect
+        val wx = Mercator.lonToX(player.longitude)
+        val wy = Mercator.latToY(player.latitude)
+        if (lastRoadProbeMs?.let { now - it < 5_000L } != true && roadProbe?.isActive != true) {
+            lastRoadProbeMs = now
+            roadProbe = scope.launch {
+                detectedRoadClass = try {
+                    renderer.inspect(wx - Math.floor(wx), wy, 17.0)?.roadClass
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
             }
         }
-        view.follow(l.latitude, l.longitude, navMode = inNavView, headingDeg = effectiveHeading, targetZoom = targetZ)
+        val zoom = RouteTracker.targetDrivingZoom(player.speed, detectedRoadClass)
+        if (zoom != null && kotlin.math.abs(view.zoom - zoom) >= 0.35) view.setFollowConfig(true, inNavView, zoom)
     }
 
     val visibleAlerts = if (settings.showRoadAlerts) roadAlerts else emptyList()
-    val overlays = remember(player, effectiveHeading, saved, searchPin, activePlan, settings.showTraffic, visibleAlerts) {
+    val overlays = remember(saved, searchPin, activePlan, settings.showTraffic, visibleAlerts) {
         MapOverlays(
-            player = player?.let { PlayerMarker(it.latitude, it.longitude, if (it.hasAccuracy()) it.accuracy else 0f, effectiveHeading, if (it.hasSpeed()) it.speed else 0f) },
             bookmarks = saved.map { Bookmark(it.lat, it.lon, it.icon, it.name) },
             searchPin = searchPin,
             route = activePlan,
@@ -510,7 +555,8 @@ private fun MapScreen(
     }
 
     fun inspectAt(vp: Viewport, sx: Float, sy: Float, onResult: (app.minemaps.engine.inspect.InspectResult?, Double, Double) -> Unit) {
-        val w = vp.screenToWorld(sx.toDouble(), sy.toDouble())
+        val flat = vp.inverseTilt(sx.toDouble(), sy.toDouble())
+        val w = vp.screenToWorld(flat.x, flat.y)
         val lat = Mercator.yToLat(w.y.coerceIn(0.0, 1.0))
         val lon = Mercator.xToLon(w.x - Math.floor(w.x))
         scope.launch {
@@ -544,11 +590,16 @@ private fun MapScreen(
                 MapView(ctx, renderer).also {
                     it.onCameraChanged = vm::onCameraChanged
                     it.setCamera(vm.camera ?: initial)
+                    it.setPaused(mapPaused)
                     controller.view = it
                 }
             },
-            onRelease = { if (controller.view === it) controller.view = null },
+            onRelease = {
+                it.setPaused(true)
+                if (controller.view === it) controller.view = null
+            },
             update = { v ->
+                v.setPaused(mapPaused)
                 v.night = dark
                 v.overlays = overlays
                 v.onCameraChanged = vm::onCameraChanged
@@ -763,12 +814,13 @@ private fun MapScreen(
                         !granted -> if (permanentlyDenied) openAppSettings() else requestPermission()
                         loc.status == LocationStatus.DISABLED -> openLocationSettings()
                         following -> {
-                            lastManualRecenterMs = System.currentTimeMillis()
+                            lastManualRecenterMs = SystemClock.elapsedRealtime()
                             val curZ = controller.view?.zoom ?: 16.5
                             val nextZ = app.minemaps.engine.routing.RouteTracker.nextRecenterZoom(curZ)
                             vm.startFollowing(nextZ)
                         }
                         else -> {
+                            lastManualRecenterMs = SystemClock.elapsedRealtime()
                             val z = controller.view?.zoom ?: 16.5
                             vm.startFollowing(if (z < 15.0) 16.5 else z)
                         }
@@ -777,8 +829,14 @@ private fun MapScreen(
             )
         }
         val zoomControls: @Composable () -> Unit = {
-            McGlyphButton(Glyph.PLUS, { controller.zoomIn() }, Modifier.semantics { contentDescription = s.zoomIn })
-            McGlyphButton(Glyph.MINUS, { controller.zoomOut() }, Modifier.semantics { contentDescription = s.zoomOut })
+            McGlyphButton(Glyph.PLUS, {
+                if (following) lastManualRecenterMs = SystemClock.elapsedRealtime()
+                controller.zoomIn()
+            }, Modifier.semantics { contentDescription = s.zoomIn })
+            McGlyphButton(Glyph.MINUS, {
+                if (following) lastManualRecenterMs = SystemClock.elapsedRealtime()
+                controller.zoomOut()
+            }, Modifier.semantics { contentDescription = s.zoomOut })
         }
         Row(
             Modifier.align(Alignment.BottomEnd).windowInsetsPadding(McInsets.only(WindowInsetsSides.Bottom + WindowInsetsSides.End)).padding(end = 12.dp, bottom = bottomPad),

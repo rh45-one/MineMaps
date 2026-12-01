@@ -1,10 +1,9 @@
 package app.minemaps.map
 
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
+import android.os.SystemClock
+import android.view.Choreographer
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -12,8 +11,15 @@ import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.widget.OverScroller
 import app.minemaps.data.Camera
+import app.minemaps.engine.geo.AngleMath
+import app.minemaps.engine.geo.GpsFix
+import app.minemaps.engine.geo.LocationSmoother
 import app.minemaps.engine.geo.Mercator
+import app.minemaps.engine.geo.PointD
+import app.minemaps.engine.geo.SmoothedPose
 import app.minemaps.engine.geo.Viewport
+import app.minemaps.engine.routing.RoutePlan
+import app.minemaps.engine.routing.RouteTracker
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.max
@@ -33,14 +39,15 @@ class MapView(context: Context, val renderer: MapRenderer) : View(context) {
 
     var overlays: MapOverlays = MapOverlays.EMPTY
         set(value) {
+            if (field === value) return
             field = value
-            invalidate()
+            redraw()
         }
     var night: Boolean = false
         set(value) {
             if (field != value) {
                 field = value
-                invalidate()
+                redraw()
             }
         }
 
@@ -52,7 +59,38 @@ class MapView(context: Context, val renderer: MapRenderer) : View(context) {
     private val scroller = OverScroller(context)
     private var lastFlingX = 0
     private var lastFlingY = 0
-    private var animator: ValueAnimator? = null
+    internal var clockMs: () -> Long = SystemClock::uptimeMillis
+    private val smoother = LocationSmoother()
+    private var lastPose: SmoothedPose? = null
+    private var deviceHeading: Float? = null
+    private var routePlan: RoutePlan? = null
+    private var following = false
+    private var navMode = false
+    private var needsRecenter = false
+    private var northUp = false
+    private var recenter: Recenter? = null
+
+    private var cameraAnimation: Animation? = null
+    private var zoomAnimation: Animation? = null
+    private var pitchAnimation: Animation? = null
+    private var targetZoom: Double? = null
+    private var targetPitch = 0f
+    private var lastCamera: Camera? = null
+    private val easing = DecelerateInterpolator(1.5f)
+    private val choreographer = Choreographer.getInstance()
+    private var frameScheduled = false
+    @Volatile private var paused = false
+    @Volatile private var detached = false
+    private val suspended: Boolean get() = paused || detached
+    private val frameCallback = Choreographer.FrameCallback {
+        frameScheduled = false
+        if (!suspended) stepFrame(clockMs())
+    }
+
+    private class Animation(val startMs: Long, val durationMs: Long, val step: (Float) -> Unit)
+
+    // Let recenter catch up to the moving follow-camera rather than flying to an old fix.
+    private class Recenter(val startMs: Long, val dx: Double, val dy: Double, val bearingOffset: Double)
     private var scaling = false
     private var lastFocusX = 0f
     private var lastFocusY = 0f
@@ -62,30 +100,28 @@ class MapView(context: Context, val renderer: MapRenderer) : View(context) {
     private val gestures = GestureDetector(
         context,
         object : GestureDetector.SimpleOnGestureListener() {
-            override fun onDown(e: MotionEvent): Boolean {
-                scroller.forceFinished(true)
-                cancelAnimation()
-                return true
-            }
+            override fun onDown(e: MotionEvent): Boolean = true
 
             override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
                 if (scaling) return false
-                onUserMoved?.invoke()
-                panBy(dx.toDouble(), dy.toDouble())
+                disengageFollow()
+                val before = worldAt((e2.x + dx).toDouble(), (e2.y + dy).toDouble())
+                placeWorldAt(before.x, before.y, e2.x.toDouble(), e2.y.toDouble())
+                cameraChanged()
                 return true
             }
 
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-                if (scaling) return false
+                if (scaling || following) return false
                 lastFlingX = 0
                 lastFlingY = 0
                 scroller.fling(0, 0, -vx.toInt(), -vy.toInt(), -FLING_RANGE, FLING_RANGE, -FLING_RANGE, FLING_RANGE)
-                postInvalidateOnAnimation()
+                scheduleFrame()
                 return true
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                onUserMoved?.invoke()
+                disengageFollow()
                 zoomAround(e.x, e.y, zoom + 1.0)
                 return true
             }
@@ -108,14 +144,13 @@ class MapView(context: Context, val renderer: MapRenderer) : View(context) {
                 scaling = true
                 lastFocusX = detector.focusX
                 lastFocusY = detector.focusY
-                scroller.forceFinished(true)
-                cancelAnimation()
-                onUserMoved?.invoke()
+                cancelCameraMotion()
+                disengageFollow()
                 return true
             }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                val before = viewport().screenToWorld(lastFocusX.toDouble(), lastFocusY.toDouble())
+                val before = worldAt(lastFocusX.toDouble(), lastFocusY.toDouble())
                 val factor = detector.scaleFactor.toDouble()
                 if (!factor.isFinite() || factor <= 0.0) return true
                 if (pendingRotation != 0.0) {
@@ -145,7 +180,8 @@ class MapView(context: Context, val renderer: MapRenderer) : View(context) {
 
     fun setCamera(camera: Camera) {
         val safe = Camera.sanitized(camera.lat, camera.lon, camera.zoom, camera.bearing) ?: return
-        cancelAnimation()
+        setFollowConfig(false, false)
+        cancelCameraMotion()
         centerX = Mercator.lonToX(safe.lon)
         centerY = Mercator.latToY(safe.lat)
         zoom = safe.zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
@@ -155,132 +191,208 @@ class MapView(context: Context, val renderer: MapRenderer) : View(context) {
 
     fun camera(): Camera = Camera(Mercator.yToLat(centerY), Mercator.xToLon(centerX), zoom, bearing)
 
-    fun requestRedraw() = postInvalidateOnAnimation()
+    fun requestRedraw() {
+        if (!suspended) postInvalidateOnAnimation()
+    }
+
+    fun setPaused(paused: Boolean) {
+        if (this.paused == paused) return
+        this.paused = paused
+        if (paused) cancelFrame() else scheduleFrame()
+    }
+
+    private fun redraw() {
+        if (!suspended) invalidate()
+    }
+
+    private fun worldAt(sx: Double, sy: Double): PointD {
+        val vp = viewport()
+        val flat = vp.inverseTilt(sx, sy)
+        return vp.screenToWorld(flat.x, flat.y)
+    }
 
     private fun placeWorldAt(wx: Double, wy: Double, sx: Double, sy: Double) {
-        val c = Viewport(wx, wy, zoom, max(width, 1), max(height, 1), renderer.pixelRatio, bearing)
-        val off = c.screenToWorld(width - sx, height - sy)
-        centerX = wrap(off.x)
-        centerY = off.y.coerceIn(0.0, 1.0)
+        val at = worldAt(sx, sy)
+        centerX = wrap(wx + (centerX - at.x))
+        centerY = (wy + (centerY - at.y)).coerceIn(0.0, 1.0)
     }
 
     private fun wrap(x: Double): Double = x - Math.floor(x)
 
     private fun panBy(dxPx: Double, dyPx: Double) {
-        val vp = viewport()
-        val c = vp.screenToWorld(width / 2.0 + dxPx, height / 2.0 + dyPx)
-        centerX = wrap(c.x)
-        centerY = c.y.coerceIn(0.0, 1.0)
-        cameraChanged()
+        val sx = width / 2.0
+        val sy = height / 2.0
+        val before = worldAt(sx + dxPx, sy + dyPx)
+        placeWorldAt(before.x, before.y, sx, sy)
     }
 
     private fun cameraChanged() {
-        invalidate()
-        onCameraChanged?.invoke(camera())
+        redraw()
+        emitCameraChanged()
     }
 
-    override fun computeScroll() {
-        if (scroller.computeScrollOffset()) {
-            val dx = scroller.currX - lastFlingX
-            val dy = scroller.currY - lastFlingY
-            lastFlingX = scroller.currX
-            lastFlingY = scroller.currY
-            panBy(dx.toDouble(), dy.toDouble())
-            postInvalidateOnAnimation()
-        }
+    private fun emitCameraChanged() {
+        val current = camera()
+        if (current == lastCamera) return
+        lastCamera = current
+        onCameraChanged?.invoke(current)
+    }
+
+    private fun advanceScroller() {
+        if (!scroller.computeScrollOffset()) return
+        val dx = scroller.currX - lastFlingX
+        val dy = scroller.currY - lastFlingY
+        lastFlingX = scroller.currX
+        lastFlingY = scroller.currY
+        if (dx != 0 || dy != 0) panBy(dx.toDouble(), dy.toDouble())
     }
 
     fun zoomBy(delta: Double) {
-        animateZoomAround(width / 2f, height / 2f, zoom + delta)
+        val target = (targetZoom ?: zoom) + delta
+        if (following) setFollowConfig(true, navMode, target)
+        else zoomAround(width / 2f, height / 2f, target)
     }
 
-    fun zoomAround(sx: Float, sy: Float, target: Double) = animateZoomAround(sx, sy, target)
-
-    private fun animateZoomAround(sx: Float, sy: Float, target: Double) {
+    fun zoomAround(sx: Float, sy: Float, target: Double) {
         if (!finite(sx.toDouble(), sy.toDouble(), target)) return
-        cancelAnimation()
-        val z0 = zoom
-        val z1 = target.coerceIn(MIN_ZOOM, MAX_ZOOM)
-        val focus = viewport().screenToWorld(sx.toDouble(), sy.toDouble())
-        runAnimation(250L) { f ->
-            zoom = z0 + (z1 - z0) * f
+        setFollowConfig(false, false)
+        cancelCameraMotion()
+        val focus = worldAt(sx.toDouble(), sy.toDouble())
+        startZoom(target, clockMs()) {
             placeWorldAt(focus.x, focus.y, sx.toDouble(), sy.toDouble())
         }
+        scheduleFrame()
     }
 
     fun animateTo(lat: Double, lon: Double, targetZoom: Double = zoom, durationMs: Long = 700L) {
         if (!finite(lat, lon, targetZoom)) return
-        cancelAnimation()
+        setFollowConfig(false, false)
+        cancelCameraMotion()
         val x0 = centerX
         val y0 = centerY
         val z0 = zoom
         val lat = lat.coerceIn(-Camera.MAX_LAT, Camera.MAX_LAT)
-        var dx = Mercator.lonToX(lon) - x0
-        if (dx > 0.5) dx -= 1.0 else if (dx < -0.5) dx += 1.0
+        val dx = wrap(Mercator.lonToX(lon) - x0 + 0.5) - 0.5
         val dy = Mercator.latToY(lat) - y0
         val z1 = targetZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
-        runAnimation(durationMs) { f ->
+        cameraAnimation = Animation(clockMs(), durationMs) { f ->
             centerX = wrap(x0 + dx * f)
             centerY = (y0 + dy * f).coerceIn(0.0, 1.0)
             zoom = z0 + (z1 - z0) * f
         }
+        scheduleFrame()
     }
 
     fun animateBearing(to: Double, durationMs: Long = 300L) {
         if (!to.isFinite()) return
-        cancelAnimation()
+        cancelCameraMotion()
+        northUp = following
+        targetPitch = 0f
         val b0 = bearing
         val p0 = pitch
         val delta = RotationGesture.angleDelta(b0, to)
-        runAnimation(durationMs) { f ->
+        cameraAnimation = Animation(clockMs(), durationMs) { f ->
             bearing = normalizeBearing(b0 + delta * f)
             pitch = p0 * (1f - f)
         }
+        scheduleFrame()
     }
 
-    private fun normalizeBearing(b: Double): Double = ((b % 360.0) + 360.0) % 360.0
+    private fun normalizeBearing(b: Double): Double = AngleMath.normalizeDeg(b)
 
     fun follow(lat: Double, lon: Double, navMode: Boolean = false, headingDeg: Float? = null, targetZoom: Double? = null) {
-        if (width == 0 || animator != null || !finite(lat, lon)) return
-        val z = (targetZoom ?: zoom).coerceIn(MIN_ZOOM, MAX_ZOOM)
-        val targetBearing = if (navMode && headingDeg != null && headingDeg.isFinite()) normalizeBearing(headingDeg.toDouble()) else bearing
-        val targetPitch = if (navMode && z >= 15.2) 38f else 0f
-        val pwx = Mercator.lonToX(lon)
-        val pwy = Mercator.latToY(lat.coerceIn(-Camera.MAX_LAT, Camera.MAX_LAT))
-        val targetCenter = if (navMode && z >= 15.2) {
-            Viewport.forwardLookCenter(pwx, pwy, z, max(height, 1), renderer.pixelRatio, targetBearing, 0.18)
-        } else {
-            app.minemaps.engine.geo.PointD(pwx, pwy)
+        if (!finite(lat, lon)) return
+        val player = overlays.player
+        updateLocation(
+            lat.coerceIn(-Camera.MAX_LAT, Camera.MAX_LAT), lon.coerceIn(-180.0, 180.0),
+            player?.accuracyM ?: 5f, headingDeg ?: player?.bearingDeg,
+            player?.speedMps ?: if (navMode) 10f else null,
+        )
+        setFollowConfig(true, navMode, targetZoom)
+    }
+
+    fun setRoutePlan(plan: RoutePlan?) {
+        routePlan = plan
+    }
+
+    fun updateLocation(
+        lat: Double,
+        lon: Double,
+        accuracyM: Float = 20f,
+        bearingDeg: Float? = null,
+        speedMps: Float? = null,
+        timestampMs: Long = clockMs(),
+        routePlan: RoutePlan? = this.routePlan,
+    ) {
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return
+        val now = clockMs()
+        renderer.engine.ensureRoadTile(Mercator.lonToX(lon), Mercator.latToY(lat))
+        val fix = GpsFix(lat, lon, accuracyM, bearingDeg, speedMps, timestampMs.takeIf { it > 0 } ?: now)
+        smoother.onLocationFix(fix, routePlan, renderer.engine.roadCache, deviceHeading, now)
+        if (northUp && cameraAnimation == null) {
+            northUp = false
+            needsRecenter = true
+            updateFollowPitch(now)
         }
-        val screen = viewport().worldToScreen(targetCenter.x, targetCenter.y)
-        val off = max(abs(screen.x - width / 2.0), abs(screen.y - height / 2.0))
-        val bDelta = RotationGesture.angleDelta(bearing, targetBearing)
-        val pDelta = targetPitch - pitch
-        val zDelta = z - zoom
-        if (off < 2.0 && abs(bDelta) < 1.2 && abs(pDelta) < 1f && abs(zDelta) < 0.05) return
-        if (off > max(width, height)) {
-            centerX = targetCenter.x
-            centerY = targetCenter.y
-            zoom = z
-            bearing = targetBearing
-            pitch = targetPitch
-            cameraChanged()
-        } else {
-            val x0 = centerX
-            val y0 = centerY
-            val z0 = zoom
-            val b0 = bearing
-            val p0 = pitch
-            var dx = targetCenter.x - x0
-            if (dx > 0.5) dx -= 1.0 else if (dx < -0.5) dx += 1.0
-            val dy = targetCenter.y - y0
-            runAnimation(450L) { f ->
-                centerX = wrap(x0 + dx * f)
-                centerY = (y0 + dy * f).coerceIn(0.0, 1.0)
-                zoom = z0 + zDelta * f
-                bearing = normalizeBearing(b0 + bDelta * f)
-                pitch = p0 + pDelta * f
-            }
+        scheduleFrame()
+    }
+
+    fun clearLocation() {
+        smoother.reset()
+        lastPose = null
+        recenter = null
+        redraw()
+    }
+
+    fun updateDeviceHeading(headingDeg: Float?) {
+        if (headingDeg == null || !headingDeg.isFinite()) return
+        deviceHeading = headingDeg
+        val now = clockMs()
+        smoother.onDeviceHeading(headingDeg, now)
+        if (!suspended && !frameScheduled && smoother.sample(now)?.isAnimating == true) scheduleFrame()
+    }
+
+    fun setFollowConfig(following: Boolean, navMode: Boolean, targetZoom: Double? = null) {
+        val wasFollowing = this.following
+        val wasNavigating = this.navMode
+        this.following = following
+        this.navMode = following && navMode
+        if (!following) {
+            if (wasFollowing) cancelCameraMotion()
+            needsRecenter = false
+            northUp = false
+            return
+        }
+        if (!wasFollowing) {
+            cancelCameraMotion()
+            needsRecenter = true
+        } else if (this.navMode && !wasNavigating) {
+            needsRecenter = true
+        }
+        val now = clockMs()
+        if (targetZoom != null && targetZoom.isFinite()) startZoom(targetZoom, now)
+        updateFollowPitch(now)
+        scheduleFrame()
+    }
+
+    private fun updateFollowPitch(now: Long) {
+        val desired = if (navMode && !northUp && (targetZoom ?: zoom) >= NAV_TILT_MIN_ZOOM) DRIVING_PITCH else 0f
+        if (pitchAnimation != null && targetPitch == desired) return
+        targetPitch = desired
+        val start = pitch
+        pitchAnimation = if (start == desired) null else Animation(now, RECENTER_MS) { f ->
+            pitch = start + (desired - start) * f
+        }
+    }
+
+    private fun startZoom(to: Double, now: Long, keepFocus: () -> Unit = {}) {
+        val z = to.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        if ((targetZoom ?: zoom) == z) return
+        targetZoom = z
+        val start = zoom
+        zoomAnimation = Animation(now, 250L) { f ->
+            zoom = start + (z - start) * f
+            keepFocus()
         }
     }
 
@@ -299,34 +411,139 @@ class MapView(context: Context, val renderer: MapRenderer) : View(context) {
         animateTo(Mercator.yToLat((y0 + y1) / 2), Mercator.xToLon((x0 + x1) / 2), z)
     }
 
-    private fun runAnimation(durationMs: Long, step: (Float) -> Unit) {
-        val a = ValueAnimator.ofFloat(0f, 1f)
-        a.duration = durationMs
-        a.interpolator = DecelerateInterpolator(1.5f)
-        a.addUpdateListener {
-            step(it.animatedValue as Float)
-            cameraChanged()
-        }
-        a.addListener(object : AnimatorListenerAdapter() {
-            override fun onAnimationEnd(animation: Animator) {
-                if (animator === animation) animator = null
+    private fun stepFrame(now: Long) {
+        val previous = lastPose
+        val pose = smoother.sample(now)
+        lastPose = pose
+        val trackedPose = pose?.takeIf { following && width > 0 && height > 0 }
+        if (trackedPose != null) {
+            if (previous != null && !trackedPose.isAnimating &&
+                (previous.lat != trackedPose.lat || previous.lon != trackedPose.lon) &&
+                RouteTracker.metersBetween(previous.lat, previous.lon, trackedPose.lat, trackedPose.lon) > 200.0
+            ) {
+                needsRecenter = false
+                recenter = null
+            } else if (needsRecenter || previous == null) {
+                startRecenter(trackedPose, now)
             }
-        })
-        animator = a
-        a.start()
+        }
+        cameraAnimation = cameraAnimation.advance(now)
+        zoomAnimation = zoomAnimation.advance(now)
+        if (zoomAnimation == null) targetZoom = null
+        pitchAnimation = pitchAnimation.advance(now)
+        advanceScroller()
+        if (trackedPose != null) alignFollowCamera(trackedPose, now)
+        cameraChanged()
+        if (pose?.isAnimating == true || cameraAnimation != null || zoomAnimation != null ||
+            pitchAnimation != null || (trackedPose != null && recenter != null) || !scroller.isFinished
+        ) scheduleFrame()
     }
 
-    private fun cancelAnimation() {
-        animator?.let {
-            animator = null
-            it.cancel()
+    private fun startRecenter(pose: SmoothedPose, now: Long) {
+        needsRecenter = false
+        val finalZoom = targetZoom ?: zoom
+        val finalBearing = followBearing(pose)
+        val target = followCenter(pose, finalZoom, targetPitch, finalBearing)
+        val dx = wrap(target.x - centerX + 0.5) - 0.5
+        val viewport = viewport()
+        val screen = viewport.worldToScreen(centerX + dx, target.y)
+        val off = max(abs(screen.x - width / 2.0), abs(screen.y - height / 2.0))
+        if (off > max(width, height) || RouteTracker.metersBetween(
+                pose.lat, pose.lon, Mercator.yToLat(centerY), Mercator.xToLon(centerX),
+            ) > 250.0
+        ) {
+            zoom = finalZoom
+            pitch = targetPitch
+            zoomAnimation = null
+            pitchAnimation = null
+            recenter = null
+            return
         }
+        val base = followCenter(pose, zoom, pitch, bearing)
+        val offsetX = wrap(centerX - base.x + 0.5) - 0.5
+        val offsetB = RotationGesture.angleDelta(finalBearing, bearing)
+        val offsetY = centerY - base.y
+        val offsetPx = Math.hypot(offsetX, offsetY) * viewport.worldSizePx
+        recenter = if (offsetPx >= 2.0 || abs(offsetB) >= 1.2) Recenter(now, offsetX, offsetY, offsetB) else null
+    }
+
+    private fun followBearing(pose: SmoothedPose): Double =
+        if (navMode && !northUp) pose.headingDeg.toDouble() else bearing
+
+    private fun followCenter(pose: SmoothedPose, zoom: Double, pitch: Float, bearing: Double): PointD =
+        Viewport.forwardLookCenter(
+            Mercator.lonToX(pose.lon), Mercator.latToY(pose.lat), zoom, height, renderer.pixelRatio,
+            bearing, 0.18 * (pitch / DRIVING_PITCH).coerceIn(0f, 1f),
+        )
+
+    private fun alignFollowCamera(pose: SmoothedPose, now: Long) {
+        val catchUp = recenter
+        val remaining = if (catchUp == null) 0f else 1f - easing.getInterpolation(progress(now, catchUp.startMs, RECENTER_MS))
+        if (navMode && !northUp) {
+            bearing = normalizeBearing(pose.headingDeg.toDouble() + (catchUp?.bearingOffset ?: 0.0) * remaining)
+        }
+        val center = followCenter(pose, zoom, pitch, bearing)
+        centerX = wrap(center.x + (catchUp?.dx ?: 0.0) * remaining)
+        centerY = (center.y + (catchUp?.dy ?: 0.0) * remaining).coerceIn(0.0, 1.0)
+        if (remaining == 0f) recenter = null
+    }
+
+    private fun progress(now: Long, start: Long, duration: Long): Float =
+        if (duration <= 0L) 1f else ((now - start).toFloat() / duration).coerceIn(0f, 1f)
+
+    private fun Animation?.advance(now: Long): Animation? {
+        if (this == null) return null
+        val progress = progress(now, startMs, durationMs)
+        step(easing.getInterpolation(progress))
+        return takeIf { progress < 1f }
+    }
+
+    private fun scheduleFrame() {
+        if (suspended || frameScheduled) return
+        frameScheduled = true
+        choreographer.postFrameCallback(frameCallback)
+    }
+
+    private fun cancelFrame() {
+        if (!frameScheduled) return
+        frameScheduled = false
+        choreographer.removeFrameCallback(frameCallback)
+    }
+
+    private fun cancelCameraMotion() {
+        scroller.forceFinished(true)
+        cameraAnimation = null
+        zoomAnimation = null
+        targetZoom = null
+        pitchAnimation = null
+        recenter = null
+    }
+
+    private fun disengageFollow() {
+        setFollowConfig(false, false)
+        onUserMoved?.invoke()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // GestureDetector calls onDoubleTap before onDown for the second tap.
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            scroller.forceFinished(true)
+            if (!following) cancelCameraMotion()
+        }
         trackRotation(event)
         scaleDetector.onTouchEvent(event)
-        if (!scaleDetector.isInProgress) gestures.onTouchEvent(event)
+        if (event.pointerCount == 2 && pendingRotation != 0.0) {
+            disengageFollow()
+            val sx = (event.getX(0) + event.getX(1)) / 2.0
+            val sy = (event.getY(0) + event.getY(1)) / 2.0
+            val before = worldAt(sx, sy)
+            bearing = normalizeBearing(bearing - pendingRotation)
+            pendingRotation = 0.0
+            placeWorldAt(before.x, before.y, sx, sy)
+            cameraChanged()
+        } else if (!scaleDetector.isInProgress) {
+            gestures.onTouchEvent(event)
+        }
         return true
     }
 
@@ -350,15 +567,32 @@ class MapView(context: Context, val renderer: MapRenderer) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        cameraChanged()
+        scheduleFrame()
     }
 
     override fun onDraw(canvas: Canvas) {
-        renderer.draw(canvas, viewport(), overlays, night)
+        // The frame callback aligned the camera using this exact pose.
+        val pose = lastPose
+        val drawOverlays = if (pose == null) overlays else MapOverlays(
+            player = PlayerMarker(pose.lat, pose.lon, pose.accuracyM, pose.headingDeg, pose.speedMps),
+            bookmarks = overlays.bookmarks,
+            searchPin = overlays.searchPin,
+            route = overlays.route,
+            showTraffic = overlays.showTraffic,
+            roadAlerts = overlays.roadAlerts,
+        )
+        renderer.draw(canvas, viewport(), drawOverlays, night)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        detached = false
+        scheduleFrame()
     }
 
     override fun onDetachedFromWindow() {
-        cancelAnimation()
+        detached = true
+        cancelFrame()
         super.onDetachedFromWindow()
     }
 
@@ -366,5 +600,8 @@ class MapView(context: Context, val renderer: MapRenderer) : View(context) {
         const val MIN_ZOOM = 3.0
         const val MAX_ZOOM = 21.5
         private const val FLING_RANGE = 100_000_000
+        private const val NAV_TILT_MIN_ZOOM = 15.2
+        private const val DRIVING_PITCH = 38f
+        private const val RECENTER_MS = 450L
     }
 }

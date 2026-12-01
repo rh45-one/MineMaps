@@ -175,6 +175,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     fun requestFlyTo(camera: Camera) {
         val safe = Camera.sanitized(camera.lat, camera.lon, camera.zoom, camera.bearing) ?: return
+        onUserMoved()
         _pendingFlyTarget.value = FlyTarget(safe, flySeq.incrementAndGet())
     }
 
@@ -238,6 +239,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
 
     fun onUserMoved() {
         following.value = false
+        pendingFlyZoom.value = null
     }
 
     fun startFollowing(zoom: Double?) {
@@ -275,7 +277,7 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         searchPin.value = LatLng(r.lat, r.lon)
         lastSelectedResult = r
         card.value = InfoCard.Result(r)
-        following.value = false
+        onUserMoved()
     }
 
     fun restoreSelectedResultCard() {
@@ -397,8 +399,6 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
                     hasIncomingPlaceTarget = true
                     searchPin.value = LatLng(cam.lat, cam.lon)
                     card.value = InfoCard.Inspect(title, "Shared location", cam.lat, cam.lon)
-                    following.value = false
-                    pendingFlyZoom.value = null
                     resultsVisible.value = false
                     typed.value = ""
                     camera = cam

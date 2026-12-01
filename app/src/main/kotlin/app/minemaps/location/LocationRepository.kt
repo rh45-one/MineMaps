@@ -246,12 +246,12 @@ class LocationRepository(private val context: Context, appScope: CoroutineScope)
             return@callbackFlow
         }
         val lock = Any()
-        var last: Location? = lastKnown()
+        var last: Location? = null
 
         fun emitCurrent() {
-            val fallback = if (synchronized(lock) { last == null }) lastKnown() else null
+            val lk = lastKnown()
             synchronized(lock) {
-                if (last == null && fallback != null) last = fallback
+                if (lk != null && isBetterLocation(lk, last)) last = lk
                 val status = when {
                     !LocationManagerCompat.isLocationEnabled(mgr) -> LocationStatus.DISABLED
                     last == null -> LocationStatus.SEARCHING

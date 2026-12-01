@@ -177,7 +177,7 @@ fun QuickMapMenuBar(
 @Composable
 fun CompassButton(bearing: State<Double>, icon: ImageBitmap?, onClick: () -> Unit) {
     val s = S
-    val visible by remember { derivedStateOf { bearing.value > 0.5 && bearing.value < 359.5 } }
+    val visible by remember(bearing) { derivedStateOf { bearing.value > 0.5 && bearing.value < 359.5 } }
     AnimatedVisibility(visible, enter = fadeIn(), exit = fadeOut()) {
         McIconButton(onClick, Modifier.semantics { contentDescription = s.resetMapToNorth }) {
             Box(
