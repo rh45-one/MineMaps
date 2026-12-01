@@ -1,7 +1,13 @@
 package app.minemaps.engine.routing
 
+import app.minemaps.engine.geo.AngleMath
 import app.minemaps.engine.geo.LatLng
+import app.minemaps.engine.geo.Mercator
+import java.lang.ref.WeakReference
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -254,3 +260,305 @@ object RouteTracker {
         return if (byRoad != null) (bySpeed * 0.6 + byRoad * 0.4) else bySpeed
     }
 }
+
+data class RouteSample(
+    val lat: Double,
+    val lon: Double,
+    val wx: Double,
+    val wy: Double,
+    val arcLengthM: Double,
+    val tangentHeadingDeg: Float,
+)
+
+data class RouteProjection(
+    val segIndex: Int,
+    val t: Double,
+    val arcLengthM: Double,
+    val distanceM: Double,
+    val lat: Double,
+    val lon: Double,
+    val wx: Double,
+    val wy: Double,
+    val tangentHeadingDeg: Float,
+)
+
+/**
+ * Precomputed Web Mercator arc-length index over [RoutePlan.points] providing O(log N) route
+ * sampling and windowed/global projection without O(N) `RoutePlan` equality/hashing.
+ */
+class RouteGeometryIndex private constructor(
+    val pointCount: Int,
+    private val sourcePointCount: Int,
+    val totalLengthM: Double,
+    private val wx: DoubleArray,
+    private val wy: DoubleArray,
+    private val cumDistM: DoubleArray,
+    private val segHeadingDeg: FloatArray,
+) {
+    fun sampleAt(arcLengthM: Double): RouteSample {
+        val s = if (arcLengthM.isFinite()) arcLengthM.coerceIn(0.0, totalLengthM) else 0.0
+        val segIdx = findSegIndex(s)
+        val (px, py) = worldPosOnSeg(segIdx, s)
+        val tangent = tangentAt(s, segIdx)
+        val normWx = wrapWx(px)
+        val clampedWy = py.coerceIn(0.0, 1.0)
+        return RouteSample(
+            lat = Mercator.yToLat(clampedWy),
+            lon = Mercator.xToLon(normWx),
+            wx = normWx,
+            wy = clampedWy,
+            arcLengthM = s,
+            tangentHeadingDeg = tangent,
+        )
+    }
+
+    internal fun unwrappedWorldPosAt(arcLengthM: Double): Pair<Double, Double> {
+        val s = if (arcLengthM.isFinite()) arcLengthM.coerceIn(0.0, totalLengthM) else 0.0
+        return worldPosOnSeg(findSegIndex(s), s)
+    }
+
+    fun snapLocal(
+        lat: Double,
+        lon: Double,
+        prevArcLengthM: Double?,
+        maxBackM: Double = 35.0,
+        maxForwardM: Double = 300.0,
+        refHeadingDeg: Float? = null,
+        maxSnapDistM: Double = 45.0,
+    ): RouteProjection? {
+        if (!lat.isFinite() || !lon.isFinite()) return null
+        if (prevArcLengthM == null || !prevArcLengthM.isFinite()) {
+            return snapGlobal(lat, lon, refHeadingDeg, maxSnapDistM)
+        }
+        val minS = max(0.0, prevArcLengthM - maxBackM.coerceAtLeast(0.0))
+        val maxS = min(totalLengthM, prevArcLengthM + maxForwardM.coerceAtLeast(0.0))
+        val startSeg = findSegIndex(minS)
+        var endSeg = findSegIndex(maxS)
+        while (endSeg < pointCount - 2 && cumDistM[endSeg + 1] <= maxS) {
+            endSeg++
+        }
+        return snapInRange(lat, lon, startSeg, endSeg, prevArcLengthM, refHeadingDeg, maxSnapDistM)
+    }
+
+    fun snapGlobal(
+        lat: Double,
+        lon: Double,
+        refHeadingDeg: Float? = null,
+        maxSnapDistM: Double = 45.0,
+    ): RouteProjection? {
+        if (!lat.isFinite() || !lon.isFinite()) return null
+        return snapInRange(lat, lon, 0, pointCount - 2, null, refHeadingDeg, maxSnapDistM)
+    }
+
+    private fun snapInRange(
+        lat: Double,
+        lon: Double,
+        startSeg: Int,
+        endSeg: Int,
+        prevArcLengthM: Double?,
+        refHeadingDeg: Float?,
+        maxSnapDistM: Double,
+    ): RouteProjection? {
+        val rawFixWx = wrapWx(Mercator.lonToX(lon))
+        val fixWy = Mercator.latToY(lat)
+        val cosLat = cos(Math.toRadians(Mercator.clampLat(lat))).coerceAtLeast(1e-6)
+        val metersPerWorld = Mercator.EARTH_CIRCUMFERENCE_M * cosLat
+        val validRefH = refHeadingDeg?.takeIf { it.isFinite() }
+
+        var bestScore = Double.POSITIVE_INFINITY
+        var bestSeg = -1
+        var bestT = 0.0
+        var bestDistM = 0.0
+        var bestS = 0.0
+
+        for (i in startSeg..endSeg) {
+            val ax = wx[i]
+            val ay = wy[i]
+            val targetWx = ax + wrapDeltaWx(rawFixWx - wrapWx(ax))
+            val sx = wx[i + 1] - ax
+            val sy = wy[i + 1] - ay
+            val lenSq = sx * sx + sy * sy
+            val t = if (lenSq <= 1e-24) 0.0 else (((targetWx - ax) * sx + (fixWy - ay) * sy) / lenSq).coerceIn(0.0, 1.0)
+            val px = ax + t * sx
+            val py = ay + t * sy
+            val distM = hypot((targetWx - px) * metersPerWorld, (fixWy - py) * metersPerWorld)
+            if (distM > maxSnapDistM) continue
+
+            val segLenM = cumDistM[i + 1] - cumDistM[i]
+            val sCand = cumDistM[i] + t * segLenM
+
+            var score = distM
+            if (validRefH != null) {
+                val hDiff = abs(AngleMath.shortestDeltaDeg(validRefH.toDouble(), segHeadingDeg[i].toDouble()))
+                score += if (hDiff > 110.0) 30.0 else (hDiff / 90.0) * 6.0
+            }
+            if (prevArcLengthM != null && sCand < prevArcLengthM - 3.0) {
+                score += min(15.0, (prevArcLengthM - sCand) * 0.25)
+            }
+
+            if (score < bestScore) {
+                bestScore = score
+                bestSeg = i
+                bestT = t
+                bestDistM = distM
+                bestS = sCand
+            }
+        }
+
+        if (bestSeg < 0) return null
+        val sample = sampleAt(bestS)
+        return RouteProjection(
+            segIndex = bestSeg,
+            t = bestT,
+            arcLengthM = bestS,
+            distanceM = bestDistM,
+            lat = sample.lat,
+            lon = sample.lon,
+            wx = sample.wx,
+            wy = sample.wy,
+            tangentHeadingDeg = sample.tangentHeadingDeg,
+        )
+    }
+
+    private fun findSegIndex(s: Double): Int {
+        val lastSeg = pointCount - 2
+        if (lastSeg <= 0) return 0
+        if (s >= totalLengthM) {
+            var idx = lastSeg
+            while (idx > 0 && cumDistM[idx + 1] - cumDistM[idx] <= 1e-6) idx--
+            return idx
+        }
+        var lo = 0
+        var hi = pointCount - 1
+        while (lo + 1 < hi) {
+            val mid = (lo + hi) ushr 1
+            if (cumDistM[mid] <= s) lo = mid else hi = mid
+        }
+        return lo.coerceIn(0, lastSeg)
+    }
+
+    private fun worldPosOnSeg(segIdx: Int, s: Double): Pair<Double, Double> {
+        val segLen = cumDistM[segIdx + 1] - cumDistM[segIdx]
+        val t = if (segLen <= 1e-6) 0.0 else ((s - cumDistM[segIdx]) / segLen).coerceIn(0.0, 1.0)
+        return (wx[segIdx] + (wx[segIdx + 1] - wx[segIdx]) * t) to (wy[segIdx] + (wy[segIdx + 1] - wy[segIdx]) * t)
+    }
+
+    private fun tangentAt(s: Double, segIdx: Int): Float {
+        if (totalLengthM <= 1e-6) return segHeadingDeg[segIdx]
+        val sBack = max(0.0, s - 3.0)
+        val sFwd = min(totalLengthM, s + 5.0)
+        val (bx, by) = worldPosOnSeg(findSegIndex(sBack), sBack)
+        val (fx, fy) = worldPosOnSeg(findSegIndex(sFwd), sFwd)
+        val midLat = Mercator.yToLat(((by + fy) * 0.5).coerceIn(0.0, 1.0))
+        val cosLat = cos(Math.toRadians(Mercator.clampLat(midLat))).coerceAtLeast(1e-6)
+        val metersPerWorld = Mercator.EARTH_CIRCUMFERENCE_M * cosLat
+        val dxM = (fx - bx) * metersPerWorld
+        val dyM = (fy - by) * metersPerWorld
+        return if (hypot(dxM, dyM) >= 1.5) {
+            AngleMath.normalizeDeg(Math.toDegrees(atan2(dxM, -dyM))).toFloat()
+        } else {
+            segHeadingDeg[segIdx]
+        }
+    }
+
+    companion object {
+        private val cacheLock = Any()
+        private val cache = arrayOfNulls<Pair<WeakReference<RoutePlan>, RouteGeometryIndex>>(2)
+        private var nextSlot = 0
+
+        fun forPlan(plan: RoutePlan): RouteGeometryIndex? {
+            val sourceCount = plan.points.size
+            if (sourceCount < 2) return null
+
+            synchronized(cacheLock) {
+                for (slot in cache) {
+                    if (slot != null && slot.first.get() === plan && slot.second.sourcePointCount == sourceCount) {
+                        return slot.second
+                    }
+                }
+            }
+
+            val built = build(plan) ?: return null
+            synchronized(cacheLock) {
+                for (slot in cache) {
+                    if (slot != null && slot.first.get() === plan && slot.second.sourcePointCount == sourceCount) {
+                        return slot.second
+                    }
+                }
+                cache[nextSlot] = WeakReference(plan) to built
+                nextSlot = (nextSlot + 1) and 1
+            }
+            return built
+        }
+
+        private fun build(plan: RoutePlan): RouteGeometryIndex? {
+            val rawPts = plan.points
+            val filtered = ArrayList<LatLng>(rawPts.size)
+            for (p in rawPts) {
+                if (p.lat.isFinite() && p.lng.isFinite() && p.lat in -90.0..90.0 && p.lng in -180.0..180.0) {
+                    filtered.add(p)
+                }
+            }
+            val n = filtered.size
+            if (n < 2) return null
+
+            val wx = DoubleArray(n)
+            val wy = DoubleArray(n)
+            val cumDistM = DoubleArray(n)
+            val segHeadingDeg = FloatArray(n - 1)
+
+            wx[0] = wrapWx(Mercator.lonToX(filtered[0].lng))
+            wy[0] = Mercator.latToY(filtered[0].lat)
+            cumDistM[0] = 0.0
+
+            for (i in 1 until n) {
+                val rawWx = wrapWx(Mercator.lonToX(filtered[i].lng))
+                val prevWx = wx[i - 1]
+                val dWx = wrapDeltaWx(rawWx - wrapWx(prevWx))
+                wx[i] = prevWx + dWx
+                wy[i] = Mercator.latToY(filtered[i].lat)
+
+                val midLat = (filtered[i - 1].lat + filtered[i].lat) * 0.5
+                val cosLat = cos(Math.toRadians(Mercator.clampLat(midLat))).coerceAtLeast(1e-6)
+                val metersPerWorld = Mercator.EARTH_CIRCUMFERENCE_M * cosLat
+                val dxM = dWx * metersPerWorld
+                val dyM = (wy[i] - wy[i - 1]) * metersPerWorld
+                val segLen = hypot(dxM, dyM)
+                cumDistM[i] = cumDistM[i - 1] + segLen
+                segHeadingDeg[i - 1] = if (segLen > 1e-3) {
+                    AngleMath.normalizeDeg(Math.toDegrees(atan2(dxM, -dyM))).toFloat()
+                } else {
+                    Float.NaN
+                }
+            }
+
+            var lastValid = Float.NaN
+            for (i in segHeadingDeg.indices) {
+                if (!segHeadingDeg[i].isNaN()) lastValid = segHeadingDeg[i] else if (!lastValid.isNaN()) segHeadingDeg[i] = lastValid
+            }
+            lastValid = Float.NaN
+            for (i in segHeadingDeg.indices.reversed()) {
+                if (!segHeadingDeg[i].isNaN()) lastValid = segHeadingDeg[i] else if (!lastValid.isNaN()) segHeadingDeg[i] = lastValid else segHeadingDeg[i] = 0f
+            }
+
+            return RouteGeometryIndex(
+                pointCount = n,
+                sourcePointCount = rawPts.size,
+                totalLengthM = cumDistM[n - 1],
+                wx = wx,
+                wy = wy,
+                cumDistM = cumDistM,
+                segHeadingDeg = segHeadingDeg,
+            )
+        }
+
+        private fun wrapWx(wx: Double): Double = wx - floor(wx)
+
+        private fun wrapDeltaWx(d: Double): Double = when {
+            d > 0.5 -> d - 1.0
+            d < -0.5 -> d + 1.0
+            else -> d
+        }
+    }
+}
+
