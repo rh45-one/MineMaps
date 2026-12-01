@@ -862,11 +862,7 @@ internal class E2eRecordingCanvas(
     private fun currentRotDeg(): Float = E2eGeo.normalize360(Math.toDegrees(atan2(cur.c.toDouble(), cur.a.toDouble()))).toFloat()
 
     override fun drawBitmap(bitmap: Bitmap, src: Rect?, dst: Rect, paint: Paint?) {
-        try {
-            super.drawBitmap(bitmap, src, dst, paint)
-        } catch (_: ArrayIndexOutOfBoundsException) {
-            // Robolectric ShadowLegacyBitmap throws negative-length arraycopy on edge-clipped blits.
-        }
+        // Record drawing commands; the assertions never read the canvas's rasterized pixels.
         if (bitmap.width == 256 && bitmap.height == 256 && cur.concatDepth > 0 && tileBearingDeg == null) {
             // MapRenderer rotates by -viewport.bearingDeg inside the tile scope
             tileBearingDeg = E2eGeo.normalize360(-currentRotDeg().toDouble())
@@ -888,11 +884,6 @@ internal class E2eRecordingCanvas(
 
     @Deprecated("Deprecated in Java")
     override fun drawBitmap(bitmap: Bitmap, left: Float, top: Float, paint: Paint?) {
-        try {
-            super.drawBitmap(bitmap, left, top, paint)
-        } catch (_: ArrayIndexOutOfBoundsException) {
-            // Robolectric ShadowLegacyBitmap throws negative-length arraycopy on edge-clipped blits.
-        }
         val x0 = left
         val y0 = top
         val x1 = left + bitmap.width

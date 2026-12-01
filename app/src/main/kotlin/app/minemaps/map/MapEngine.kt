@@ -5,37 +5,86 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
+import android.os.SystemClock
+import android.util.Log
 import app.minemaps.BuildConfig
 import app.minemaps.engine.art.EngineResources
 import app.minemaps.engine.art.TextureAtlas
 import app.minemaps.engine.art.TexturePack
 import app.minemaps.engine.art.importer.MinecraftImporter
-import kotlinx.serialization.json.jsonObject
-import app.minemaps.engine.labels.NameResolver
 import app.minemaps.engine.data.DiskTileCache
 import app.minemaps.engine.data.OpenMapTilesSource
 import app.minemaps.engine.data.TileRepository
+import app.minemaps.engine.geo.RoadNetworkCache
+import app.minemaps.engine.geo.TileKey
+import app.minemaps.engine.labels.NameResolver
 import app.minemaps.engine.search.PlaceIndex
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.jsonObject
 import okhttp3.OkHttpClient
 import java.io.File
+import java.io.IOException
+import kotlin.math.floor
 
 class MapEngine(context: Context, val client: OkHttpClient, placeIndex: PlaceIndex? = null) {
     val cache = DiskTileCache(File(context.cacheDir, "tiles"))
     val source = OpenMapTilesSource(BuildConfig.TILEJSON_URL, client, BuildConfig.USER_AGENT, cache)
+    val transliterator = AndroidTransliterator()
+    internal val roadCache = RoadNetworkCache()
     val repository = TileRepository(source).also { repo ->
-        if (placeIndex != null) {
-            val resolver = NameResolver(NameResolver.Mode.ENGLISH, AndroidTransliterator())
-            repo.onDecoded = { key, tile -> placeIndex.add(key, tile, resolver) }
+        val resolver = NameResolver(NameResolver.Mode.ENGLISH, transliterator)
+        repo.onDecoded = { key, tile ->
+            runCatching { roadCache.onTileDecoded(key, tile) }
+            placeIndex?.add(key, tile, resolver)
         }
     }
+    private val roadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val warmingRoadTiles = HashSet<TileKey>()
+    private val roadRetryAt = object : LinkedHashMap<TileKey, Long>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<TileKey, Long>?) = size > 64
+    }
+
+    /** Reuse the normal tile pipeline even when the viewport isn't over the player. */
+    internal fun ensureRoadTile(wx: Double, wy: Double) {
+        if (!wx.isFinite() || !wy.isFinite()) return
+        val z = minOf(RoadNetworkCache.DEFAULT_MAX_ZOOM, repository.maxZoom)
+        val side = 1 shl z
+        val x = ((wx - floor(wx)) * side).toInt().coerceIn(0, side - 1)
+        val y = (wy * side).toInt().coerceIn(0, side - 1)
+        val key = TileKey(z, x, y)
+        synchronized(warmingRoadTiles) {
+            if (roadCache.hasTile(key) || warmingRoadTiles.size >= MAX_ROAD_REQUESTS ||
+                SystemClock.elapsedRealtime() < (roadRetryAt[key] ?: 0L) || !warmingRoadTiles.add(key)
+            ) return
+        }
+        roadScope.launch {
+            try {
+                val tile = repository.get(key)
+                // A decoded tile can outlive its road-cache entry.
+                if (!roadCache.hasTile(key)) roadCache.onTileDecoded(key, tile)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                synchronized(warmingRoadTiles) {
+                    roadRetryAt[key] = SystemClock.elapsedRealtime() + ROAD_RETRY_MS
+                }
+                if (e !is IOException) Log.w("MineMaps", "Road tile could not be indexed", e)
+            } finally {
+                synchronized(warmingRoadTiles) { warmingRoadTiles.remove(key) }
+            }
+        }
+    }
+
     private val atlases = HashMap<TexturePack, TextureAtlas>()
     val packStore = TexturePackStore(context.filesDir)
 
     @Volatile
     private var stored: StoredPack? = null
     val packRevision = kotlinx.coroutines.flow.MutableStateFlow(0)
-    val transliterator = AndroidTransliterator()
-
     fun nameResolver(mode: NameResolver.Mode) = NameResolver(mode, transliterator)
 
     val typeface: Typeface = loadTypeface(context)
@@ -108,4 +157,9 @@ class MapEngine(context: Context, val client: OkHttpClient, placeIndex: PlaceInd
     }
 
     fun clearCache() = cache.clear()
+
+    private companion object {
+        const val MAX_ROAD_REQUESTS = 2
+        const val ROAD_RETRY_MS = 15_000L
+    }
 }

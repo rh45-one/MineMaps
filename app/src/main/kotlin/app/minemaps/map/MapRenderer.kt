@@ -10,6 +10,8 @@ import android.graphics.Typeface
 import android.util.Log
 import okhttp3.Request
 import app.minemaps.engine.data.MapTileProvider
+import app.minemaps.engine.geo.AngleMath
+import app.minemaps.engine.geo.LatLng
 import app.minemaps.engine.geo.Mercator
 import app.minemaps.engine.geo.TileKey
 import app.minemaps.engine.geo.Viewport
@@ -43,13 +45,14 @@ import java.util.EnumMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 class MapRenderer(
-    private val engine: MapEngine,
+    internal val engine: MapEngine,
     val profile: RenderProfile,
     val density: Float,
     pixelRatioOverride: Float? = null,
@@ -176,9 +179,7 @@ class MapRenderer(
     private var lastLayout: PlacedLayout? = null
 
     private data class LayoutKey(
-        val bearing: Double,
-        val cy: Double,
-        val zoom: Double,
+        val zoom: Int,
         val w: Int,
         val h: Int,
         val focalX: Double,
@@ -187,13 +188,16 @@ class MapRenderer(
         val visTop: Double,
         val visRight: Double,
         val visBottom: Double,
-        val pitchDeg: Float,
+        val tilted: Boolean,
+        val tiltDensity: Float,
+        val pixelRatio: Float,
         val version: Int,
         val icons: Boolean,
         val vts: List<TileKey>,
         val bookmarks: List<Bookmark>,
         val pack: TexturePack,
-        val markers: List<Double>,
+        val hasPlayer: Boolean,
+        val searchPin: LatLng?,
     )
 
     private var drawFrames = 0
@@ -465,23 +469,29 @@ class MapRenderer(
         }
     }
 
-    private var layoutOriginX = 0.0
-    private var layoutOriginY = 0.0
+    private var layoutViewport: Viewport? = null
+    private var layoutPlayer: Obstacle? = null
 
     private fun drawLabels(canvas: Canvas, viewport: Viewport, tiles: List<TileKey>, overlays: MapOverlays) {
         val bookmarks = overlays.bookmarks
-        val markers = markerKey(overlays)
+        val markers = markerObstacles(viewport, overlays)
+        val player = if (overlays.player != null) markers.first() else null
         val vts = tiles.map { provider.vectorTileKey(it) }.distinct().sortedWith(compareBy({ it.z }, { it.x }, { it.y }))
-        val origin = viewport.worldToScreen(layoutOriginX, layoutOriginY)
-        var shiftX = origin.x - viewport.focalX
-        var shiftY = origin.y - viewport.focalY
         val key = LayoutKey(
-            viewport.bearingDeg, 0.0, viewport.zoom, viewport.widthPx, viewport.heightPx,
+            floor(viewport.zoom).toInt(), viewport.widthPx, viewport.heightPx,
             viewport.focalX, viewport.focalY, viewport.visLeft, viewport.visTop, viewport.visRight, viewport.visBottom,
-            viewport.pitchDeg, labelVersion.get(), showIcons, vts, bookmarks, activePack, markers,
+            viewport.pitchDeg > 0.5f, viewport.tiltDensity, viewport.pixelRatio,
+            labelVersion.get(), showIcons, vts, bookmarks, activePack, player != null, overlays.searchPin,
         )
+        val previous = layoutViewport
+        val previousPlayer = layoutPlayer
+        val playerReusePx = max(48f, 16f * iconFactor)
+        val playerMoved = player != null && previousPlayer != null &&
+            (abs(player.x0 - previousPlayer.x0) > playerReusePx || abs(player.y0 - previousPlayer.y0) > playerReusePx)
         var layout = lastLayout
-        if (key != lastLayoutKey || layout == null || Math.abs(shiftX) > LAYOUT_MARGIN_PX / 2 || Math.abs(shiftY) > LAYOUT_MARGIN_PX / 2) {
+        if (key != lastLayoutKey || layout == null || previous == null ||
+            playerMoved || !canReuseLayout(previous, viewport)
+        ) {
             val labels = ArrayList<Label>()
             val pois = ArrayList<Poi>()
             for (vt in vts) {
@@ -502,27 +512,25 @@ class MapRenderer(
             layout = LabelLayout.layout(
                 labels, pois, expanded, measure, profile, 16f * iconFactor,
                 bookmarkObstacles(expanded, bookmarks, viewport.zoom),
-                markerObstacles(expanded, overlays),
+                markers.map { Obstacle(it.x0 + m, it.y0 + m, it.x1 + m, it.y1 + m) },
                 panMarginPx = m.toFloat(),
             )
             lastLayout = layout
             lastLayoutKey = key
-            layoutOriginX = viewport.centerX
-            layoutOriginY = viewport.centerY
-            shiftX = 0.0
-            shiftY = 0.0
+            layoutViewport = viewport
+            layoutPlayer = player
         }
-        val dx = (shiftX - LAYOUT_MARGIN_PX).toFloat()
-        val dy = (shiftY - LAYOUT_MARGIN_PX).toFloat()
         val vLeft = viewport.visLeft.toFloat()
         val vTop = viewport.visTop.toFloat()
         val vRight = viewport.visRight.toFloat()
         val vBottom = viewport.visBottom.toFloat()
         val r = FloatArray(4)
         for (icon in layout.icons) {
-            val (ix, iy) = projectScreen(viewport, icon.cx + dx, icon.cy + dy)
+            val pt = viewport.worldToScreen(icon.poi.wx, icon.poi.wy)
+            val (ix, iy) = projectScreen(viewport, pt.x.toFloat(), pt.y.toFloat())
             val half = icon.size / 2f
             bookmarkRect(icon.poi.icon, ix, iy, icon.size, r)
+            if (markers.any { it.overlaps(r[0], r[1], r[2], r[3], LabelLayout.ICON_PAD) }) continue
             if (r[2] >= vLeft && r[0] <= vRight && r[3] >= vTop && r[1] <= vBottom) {
                 drawIcon(canvas, icon.poi.icon, ix, iy, icon.size)
             }
@@ -533,14 +541,18 @@ class MapRenderer(
                 val nx1 = nx + it.width / 2f
                 val ny0 = ny - it.height / 2f
                 val ny1 = ny + it.height / 2f
-                if (nx1 >= vLeft && nx0 <= vRight && ny1 >= vTop && ny0 <= vBottom) {
+                if (nx1 >= vLeft && nx0 <= vRight && ny1 >= vTop && ny0 <= vBottom &&
+                    markers.none { it.overlaps(nx0, ny0, nx1, ny1, LabelLayout.TEXT_PAD) }
+                ) {
                     drawText(canvas, it.text, nx, ny, 0f, LabelKind.POI_NAME)
                 }
             }
         }
         for (l in layout.labels) {
-            val (lx, ly) = projectScreen(viewport, l.cx + dx, l.cy + dy)
-            val rad = Math.toRadians(l.angleDeg.toDouble())
+            val pt = viewport.worldToScreen(l.label.wx, l.label.wy)
+            val (lx, ly) = projectScreen(viewport, pt.x.toFloat(), pt.y.toFloat())
+            val angle = if (l.label.oriented) LabelLayout.normalizeAngle(l.label.angleDeg - viewport.bearingDeg).toFloat() else l.angleDeg
+            val rad = Math.toRadians(angle.toDouble())
             val c = abs(cos(rad)).toFloat()
             val s = abs(sin(rad)).toFloat()
             val bw = l.width * c + l.height * s
@@ -549,11 +561,26 @@ class MapRenderer(
             val y0 = ly - bh / 2f
             val x1 = lx + bw / 2f
             val y1 = ly + bh / 2f
-            if (x1 >= vLeft && x0 <= vRight && y1 >= vTop && y0 <= vBottom) {
-                drawText(canvas, l.label.text, lx, ly, l.angleDeg, l.label.kind)
+            if (x1 >= vLeft && x0 <= vRight && y1 >= vTop && y0 <= vBottom &&
+                markers.none { it.overlaps(x0, y0, x1, y1, LabelLayout.TEXT_PAD) }
+            ) {
+                drawText(canvas, l.label.text, lx, ly, angle, l.label.kind)
             }
         }
     }
+
+    // Measure against the last layout, so crossing a bucket edge can't repeatedly rebuild it.
+    private fun canReuseLayout(previous: Viewport, viewport: Viewport): Boolean {
+        val origin = viewport.worldToScreen(previous.centerX, previous.centerY)
+        return abs(origin.x - viewport.focalX) <= LAYOUT_MARGIN_PX / 2 &&
+            abs(origin.y - viewport.focalY) <= LAYOUT_MARGIN_PX / 2 &&
+            abs(AngleMath.shortestDeltaDeg(previous.bearingDeg, viewport.bearingDeg)) <= 2.0 &&
+            abs(previous.zoom - viewport.zoom) <= 0.05 &&
+            abs(previous.pitchDeg - viewport.pitchDeg) <= 2f
+    }
+
+    private fun Obstacle.overlaps(left: Float, top: Float, right: Float, bottom: Float, pad: Float) =
+        left < x1 + pad && right > x0 - pad && top < y1 + pad && bottom > y0 - pad
 
     private data class LabelKey(val text: String, val kind: LabelKind, val night: Boolean, val scale: Float)
 
@@ -633,11 +660,6 @@ class MapRenderer(
         out[1] = y - a.y * f
         out[2] = out[0] + size
         out[3] = out[1] + size
-    }
-
-    private fun markerKey(o: MapOverlays): List<Double> = buildList {
-        o.player?.let { add(it.lat); add(it.lon) }
-        o.searchPin?.let { add(it.lat); add(it.lng) }
     }
 
     /** The player arrow (plus a 4 dp pad) and the search pin are kept free of place, water and road labels. */
