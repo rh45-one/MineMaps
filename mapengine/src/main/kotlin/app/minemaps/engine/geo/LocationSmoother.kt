@@ -241,10 +241,12 @@ class LocationSmoother(private val config: Config = Config()) {
         val score: Double,
     )
 
-    private data class CreepStreakUpdate(
-        val streak: Int,
+    private data class CreepStreak(
         val prevWx: Double,
         val prevWy: Double,
+        val count: Int = 0,
+        val heldStep: Boolean = false,
+        val usedJitterTolerance: Boolean = false,
     )
 
     private class Trajectory(
@@ -285,18 +287,12 @@ class LocationSmoother(private val config: Config = Config()) {
 
     private var anchorWx = 0.0
     private var anchorWy = 0.0
-    private var isStationary = false
-    private var stationaryPrevFixWx = 0.0
-    private var stationaryPrevFixWy = 0.0
-    private var hasStationaryPrevFix = false
-    private var stationaryMoveStreak = 0
+    private var stationaryCreep: CreepStreak? = null
     private var nullAnchorWx = 0.0
     private var nullAnchorWy = 0.0
-    private var nullPrevFixWx = 0.0
-    private var nullPrevFixWy = 0.0
-    private var nullDwellStartMs = Long.MIN_VALUE
+    private var nullDwellStartMs = 0L
     private var nullDwellFixCount = 0
-    private var nullCreepStreak = 0
+    private var nullCreep: CreepStreak? = null
     private var latestDeviceHeadingDeg: Float? = null
 
     private var lastRoutePlanRef: java.lang.ref.WeakReference<RoutePlan>? = null
@@ -343,36 +339,9 @@ class LocationSmoother(private val config: Config = Config()) {
                 prevFixWy = fixWy
                 anchorWx = rawFixWx
                 anchorWy = fixWy
-                isStationary = cleanSpeed != null && cleanSpeed < config.stationaryEnterSpeedMps
-                if (isStationary) {
-                    stationaryPrevFixWx = rawFixWx
-                    stationaryPrevFixWy = fixWy
-                    hasStationaryPrevFix = true
-                    stationaryMoveStreak = 0
-                    nullDwellStartMs = Long.MIN_VALUE
-                    nullDwellFixCount = 0
-                    nullCreepStreak = 0
-                } else if (cleanSpeed == null) {
-                    stationaryPrevFixWx = 0.0
-                    stationaryPrevFixWy = 0.0
-                    hasStationaryPrevFix = false
-                    stationaryMoveStreak = 0
-                    nullAnchorWx = rawFixWx
-                    nullAnchorWy = fixWy
-                    nullPrevFixWx = rawFixWx
-                    nullPrevFixWy = fixWy
-                    nullDwellStartMs = effNowMs
-                    nullDwellFixCount = 0
-                    nullCreepStreak = 0
-                } else {
-                    stationaryPrevFixWx = 0.0
-                    stationaryPrevFixWy = 0.0
-                    hasStationaryPrevFix = false
-                    stationaryMoveStreak = 0
-                    nullDwellStartMs = Long.MIN_VALUE
-                    nullDwellFixCount = 0
-                    nullCreepStreak = 0
-                }
+                val isStationary = cleanSpeed != null && cleanSpeed < config.stationaryEnterSpeedMps
+                stationaryCreep = if (isStationary) CreepStreak(rawFixWx, fixWy) else null
+                if (cleanSpeed == null) startNullDwell(rawFixWx, fixWy, effNowMs)
 
                 val routeSnap = if (routeIdx != null) {
                     val snapMax = snapThresholdM(cleanAccM)
@@ -445,36 +414,10 @@ class LocationSmoother(private val config: Config = Config()) {
                     (distFromPrevFixM / dtFixSec) > config.teleportImpliedSpeedMps)
 
             if (isTeleport) {
-                isStationary = cleanSpeed != null && cleanSpeed < config.stationaryEnterSpeedMps
-                if (isStationary) {
-                    stationaryPrevFixWx = rawFixWx
-                    stationaryPrevFixWy = fixWy
-                    hasStationaryPrevFix = true
-                    stationaryMoveStreak = 0
-                    nullDwellStartMs = Long.MIN_VALUE
-                    nullDwellFixCount = 0
-                    nullCreepStreak = 0
-                } else if (cleanSpeed == null) {
-                    stationaryPrevFixWx = 0.0
-                    stationaryPrevFixWy = 0.0
-                    hasStationaryPrevFix = false
-                    stationaryMoveStreak = 0
-                    nullAnchorWx = rawFixWx
-                    nullAnchorWy = fixWy
-                    nullPrevFixWx = rawFixWx
-                    nullPrevFixWy = fixWy
-                    nullDwellStartMs = effNowMs
-                    nullDwellFixCount = 0
-                    nullCreepStreak = 0
-                } else {
-                    stationaryPrevFixWx = 0.0
-                    stationaryPrevFixWy = 0.0
-                    hasStationaryPrevFix = false
-                    stationaryMoveStreak = 0
-                    nullDwellStartMs = Long.MIN_VALUE
-                    nullDwellFixCount = 0
-                    nullCreepStreak = 0
-                }
+                val isStationary = cleanSpeed != null && cleanSpeed < config.stationaryEnterSpeedMps
+                stationaryCreep = if (isStationary) CreepStreak(rawFixWx, fixWy) else null
+                nullCreep = null
+                if (cleanSpeed == null) startNullDwell(rawFixWx, fixWy, effNowMs)
                 lastMatchedRoadClass = null
                 lastMatchedPoly = null
 
@@ -518,41 +461,28 @@ class LocationSmoother(private val config: Config = Config()) {
             }
 
             // 2. Stationary jitter hysteresis (F6)
-            if (isStationary) {
+            val previousStationaryCreep = stationaryCreep
+            if (previousStationaryCreep != null) {
                 val anchorUnwrapped = unwrapNear(anchorWx, rawFixWx)
                 val distFromAnchorM = worldDistanceM(anchorUnwrapped, anchorWy, rawFixWx, fixWy)
-                if (hasStationaryPrevFix) {
-                    val upd = updateOutwardCreepStreak(
-                        anchorWx = anchorWx,
-                        anchorWy = anchorWy,
-                        prevWx = stationaryPrevFixWx,
-                        prevWy = stationaryPrevFixWy,
-                        fixWx = rawFixWx,
-                        fixWy = fixWy,
-                        currentStreak = stationaryMoveStreak,
-                    )
-                    stationaryMoveStreak = upd.streak
-                    stationaryPrevFixWx = upd.prevWx
-                    stationaryPrevFixWy = upd.prevWy
-                } else {
-                    stationaryPrevFixWx = rawFixWx
-                    stationaryPrevFixWy = fixWy
-                    hasStationaryPrevFix = true
-                    stationaryMoveStreak = if (distFromAnchorM >= 0.3) 1 else 0
-                }
+                val creep = updateOutwardCreepStreak(anchorWx, anchorWy, previousStationaryCreep, rawFixWx, fixWy)
+                stationaryCreep = creep
                 val exitDistM = max(
                     config.stationaryExitMinDistM,
                     min(cleanAccM.toDouble() * 0.45, 7.5),
                 )
+                // With no speed reading, only unambiguous outward steps qualify for the shorter exit distance.
+                val confirmedNullCreep = creep.count >= 3 && !creep.usedJitterTolerance &&
+                    distFromAnchorM >= config.stationaryNullCreepDistM
+                val nullExitStreak = if (creep.usedJitterTolerance) 3 else 2
                 val shouldExit =
                     (cleanSpeed != null && cleanSpeed >= config.stationaryExitSpeedMps &&
                         distFromAnchorM >= config.stationaryExitMovingDistM) ||
                     (cleanSpeed != null && cleanSpeed >= config.stationaryCreepSpeedMps &&
-                        stationaryMoveStreak >= 2 &&
+                        creep.count >= 2 &&
                         distFromAnchorM >= config.stationaryCreepExitMinDistM) ||
-                    (cleanSpeed == null &&
-                        ((stationaryMoveStreak >= 3 && distFromAnchorM >= config.stationaryNullCreepDistM) ||
-                            (stationaryMoveStreak >= 2 && distFromAnchorM >= config.stationaryNullCreepTwoStepDistM))) ||
+                    (cleanSpeed == null && (confirmedNullCreep ||
+                        (creep.count >= nullExitStreak && distFromAnchorM >= config.stationaryNullCreepTwoStepDistM))) ||
                     distFromAnchorM >= exitDistM
 
                 if (!shouldExit) {
@@ -615,16 +545,8 @@ class LocationSmoother(private val config: Config = Config()) {
                     )
                     return
                 } else {
-                    isStationary = false
-                    stationaryMoveStreak = 0
-                    hasStationaryPrevFix = false
-                    nullAnchorWx = rawFixWx
-                    nullAnchorWy = fixWy
-                    nullPrevFixWx = rawFixWx
-                    nullPrevFixWy = fixWy
-                    nullDwellStartMs = effNowMs
-                    nullDwellFixCount = 0
-                    nullCreepStreak = 0
+                    stationaryCreep = null
+                    startNullDwell(rawFixWx, fixWy, effNowMs)
                 }
             } else {
                 var shouldEnterStationary = false
@@ -632,27 +554,25 @@ class LocationSmoother(private val config: Config = Config()) {
                 var targetAnchorWy = curWy
 
                 if (cleanSpeed != null) {
-                    nullDwellStartMs = Long.MIN_VALUE
-                    nullDwellFixCount = 0
-                    nullCreepStreak = 0
+                    nullCreep = null
                     if (cleanSpeed < config.stationaryEnterSpeedMps && distFromCurM <= config.stationaryEnterDistM) {
                         shouldEnterStationary = true
                         val prevTraj = trajectory!!
-                        val wasMoving = cur.speedMps >= config.stationaryEnterSpeedMps || effNowMs < prevTraj.posEndMs
+                        val prevTravelM = prevTraj.localPath?.totalLengthM
+                            ?: abs(prevTraj.routeTargetS - prevTraj.routeStartS)
+                        val finishedApproach = prevTraj.posEndMs > prevTraj.startMs &&
+                            prevTravelM > STATIONARY_SETTLE_DEADBAND_M && distFromCurM > STATIONARY_SETTLE_DEADBAND_M
+                        val wasMoving = cur.speedMps >= config.stationaryEnterSpeedMps ||
+                            effNowMs < prevTraj.posEndMs || finishedApproach
                         if (wasMoving) {
                             targetAnchorWx = rawFixWx
                             targetAnchorWy = fixWy
                         }
                     }
                 } else {
-                    if (nullDwellStartMs == Long.MIN_VALUE) {
-                        nullAnchorWx = rawFixWx
-                        nullAnchorWy = fixWy
-                        nullPrevFixWx = rawFixWx
-                        nullPrevFixWy = fixWy
-                        nullDwellStartMs = effNowMs
-                        nullDwellFixCount = 0
-                        nullCreepStreak = 0
+                    val previousNullCreep = nullCreep
+                    if (previousNullCreep == null) {
+                        startNullDwell(rawFixWx, fixWy, effNowMs)
                     } else {
                         val distFromNullAnchorM = worldDistanceM(
                             unwrapNear(nullAnchorWx, rawFixWx),
@@ -660,29 +580,15 @@ class LocationSmoother(private val config: Config = Config()) {
                             rawFixWx,
                             fixWy,
                         )
-                        val upd = updateOutwardCreepStreak(
-                            anchorWx = nullAnchorWx,
-                            anchorWy = nullAnchorWy,
-                            prevWx = nullPrevFixWx,
-                            prevWy = nullPrevFixWy,
-                            fixWx = rawFixWx,
-                            fixWy = fixWy,
-                            currentStreak = nullCreepStreak,
-                        )
-                        if (distFromNullAnchorM > config.stationaryEnterDistM || upd.streak >= 2) {
-                            nullAnchorWx = rawFixWx
-                            nullAnchorWy = fixWy
-                            nullPrevFixWx = rawFixWx
-                            nullPrevFixWy = fixWy
-                            nullDwellStartMs = effNowMs
-                            nullDwellFixCount = 0
-                            nullCreepStreak = 0
+                        val creep = updateOutwardCreepStreak(nullAnchorWx, nullAnchorWy, previousNullCreep, rawFixWx, fixWy)
+                        if (distFromNullAnchorM > config.stationaryEnterDistM || creep.count >= 2) {
+                            startNullDwell(rawFixWx, fixWy, effNowMs)
                         } else {
-                            nullPrevFixWx = upd.prevWx
-                            nullPrevFixWy = upd.prevWy
-                            nullCreepStreak = upd.streak
+                            nullCreep = creep
                             nullDwellFixCount++
-                            if (effNowMs - nullDwellStartMs >= config.stationaryNullDwellMs && nullDwellFixCount >= 2) {
+                            if (effNowMs - nullDwellStartMs >= config.stationaryNullDwellMs &&
+                                nullDwellFixCount >= 2 && !creep.heldStep
+                            ) {
                                 shouldEnterStationary = true
                                 val oldPrevUnwrapped = unwrapNear(oldPrevFixWx, rawFixWx)
                                 targetAnchorWx = wrapWx((oldPrevUnwrapped + rawFixWx) * 0.5)
@@ -693,21 +599,15 @@ class LocationSmoother(private val config: Config = Config()) {
                 }
 
                 if (shouldEnterStationary) {
-                    isStationary = true
-                    stationaryPrevFixWx = rawFixWx
-                    stationaryPrevFixWy = fixWy
-                    hasStationaryPrevFix = true
-                    stationaryMoveStreak = 0
-                    nullDwellStartMs = Long.MIN_VALUE
-                    nullDwellFixCount = 0
-                    nullCreepStreak = 0
+                    stationaryCreep = CreepStreak(rawFixWx, fixWy)
+                    nullCreep = null
 
                     anchorWx = targetAnchorWx
                     anchorWy = targetAnchorWy
 
                     val curUnwrappedWx = unwrapNear(curWx, targetAnchorWx)
                     val settleDistM = worldDistanceM(curUnwrappedWx, curWy, targetAnchorWx, targetAnchorWy)
-                    val shouldSettle = settleDistM > 0.3 || cur.speedMps >= config.stationaryEnterSpeedMps
+                    val shouldSettle = settleDistM > STATIONARY_SETTLE_DEADBAND_M || cur.speedMps >= config.stationaryEnterSpeedMps
                     val settleMs = if (!shouldSettle) {
                         0L
                     } else {
@@ -977,18 +877,12 @@ class LocationSmoother(private val config: Config = Config()) {
         hasEma = false
         anchorWx = 0.0
         anchorWy = 0.0
-        isStationary = false
-        stationaryPrevFixWx = 0.0
-        stationaryPrevFixWy = 0.0
-        hasStationaryPrevFix = false
-        stationaryMoveStreak = 0
+        stationaryCreep = null
         nullAnchorWx = 0.0
         nullAnchorWy = 0.0
-        nullPrevFixWx = 0.0
-        nullPrevFixWy = 0.0
-        nullDwellStartMs = Long.MIN_VALUE
+        nullDwellStartMs = 0L
         nullDwellFixCount = 0
-        nullCreepStreak = 0
+        nullCreep = null
         latestDeviceHeadingDeg = null
         lastRoutePlanRef = null
         lastRouteIndex = null
@@ -1278,17 +1172,23 @@ class LocationSmoother(private val config: Config = Config()) {
         return globalScore + 8.0 < localScore
     }
 
+    private fun startNullDwell(fixWx: Double, fixWy: Double, nowMs: Long) {
+        nullAnchorWx = fixWx
+        nullAnchorWy = fixWy
+        nullDwellStartMs = nowMs
+        nullDwellFixCount = 0
+        nullCreep = CreepStreak(fixWx, fixWy)
+    }
+
     private fun updateOutwardCreepStreak(
         anchorWx: Double,
         anchorWy: Double,
-        prevWx: Double,
-        prevWy: Double,
+        previous: CreepStreak,
         fixWx: Double,
         fixWy: Double,
-        currentStreak: Int,
-    ): CreepStreakUpdate {
+    ): CreepStreak {
         val anchorUnwrappedWx = unwrapNear(anchorWx, fixWx)
-        val prevUnwrappedWx = unwrapNear(prevWx, fixWx)
+        val prevUnwrappedWx = unwrapNear(previous.prevWx, fixWx)
         val midLat = Mercator.yToLat(((anchorWy + fixWy) * 0.5).coerceIn(0.0, 1.0))
         val mPerWorld = metersPerWorldAtLat(midLat)
 
@@ -1296,30 +1196,40 @@ class LocationSmoother(private val config: Config = Config()) {
         val aToFixY = (fixWy - anchorWy) * mPerWorld
         val distFromAnchorM = hypot(aToFixX, aToFixY)
         if (distFromAnchorM < 0.3) {
-            return CreepStreakUpdate(0, fixWx, fixWy)
+            return CreepStreak(fixWx, fixWy)
         }
 
         val stepX = (fixWx - prevUnwrappedWx) * mPerWorld
-        val stepY = (fixWy - prevWy) * mPerWorld
+        val stepY = (fixWy - previous.prevWy) * mPerWorld
         val stepDistM = hypot(stepX, stepY)
         if (stepDistM < 0.25) {
-            return CreepStreakUpdate(currentStreak, prevWx, prevWy)
+            return if (previous.heldStep) previous.copy(heldStep = false) else previous
         }
 
         val aToPrevX = (prevUnwrappedWx - anchorUnwrappedWx) * mPerWorld
-        val aToPrevY = (prevWy - anchorWy) * mPerWorld
+        val aToPrevY = (previous.prevWy - anchorWy) * mPerWorld
         val prevDistFromAnchorM = hypot(aToPrevX, aToPrevY)
-        if (prevDistFromAnchorM < 0.3) {
-            return CreepStreakUpdate(currentStreak + 1, fixWx, fixWy)
+        val radialGainM = distFromAnchorM - prevDistFromAnchorM
+        val outwardDot = aToPrevX * stepX + aToPrevY * stepY
+        if (prevDistFromAnchorM < 0.3 ||
+            (outwardDot >= 0.5 * prevDistFromAnchorM * stepDistM && radialGainM > 0.15)
+        ) {
+            return CreepStreak(fixWx, fixWy, previous.count + 1, usedJitterTolerance = previous.usedJitterTolerance)
         }
 
-        val cosOutward = (aToPrevX * stepX + aToPrevY * stepY) / (prevDistFromAnchorM * stepDistM)
-        val nextStreak = if (cosOutward >= 0.5 && distFromAnchorM > prevDistFromAnchorM + 0.15) {
-            currentStreak + 1
-        } else {
-            0
+        // A sideways wobble can make a forward step look off-course; compare the fixes to the anchor ray.
+        val prevAlongRayM = (aToPrevX * aToFixX + aToPrevY * aToFixY) / distFromAnchorM
+        val prevAcrossRayM = abs(aToPrevX * aToFixY - aToPrevY * aToFixX) / distFromAnchorM
+        if (radialGainM > 0.15 && prevAlongRayM >= 0.0 && prevAcrossRayM <= 0.75) {
+            return CreepStreak(fixWx, fixWy, previous.count + 1, usedJitterTolerance = true)
         }
-        return CreepStreakUpdate(nextStreak, fixWx, fixWy)
+        // Keep the last outward fix for one ambiguous step, so repeated reversals still break the streak.
+        if (previous.count > 0 && !previous.heldStep && stepDistM <= 0.9 &&
+            prevAlongRayM >= prevDistFromAnchorM * 0.5 && radialGainM >= -0.35
+        ) {
+            return previous.copy(heldStep = true, usedJitterTolerance = true)
+        }
+        return CreepStreak(fixWx, fixWy)
     }
 
     private fun matchRoadPath(
@@ -1808,6 +1718,7 @@ class LocationSmoother(private val config: Config = Config()) {
 
     private companion object {
         const val MIN_COS_LAT = 1e-6
+        const val STATIONARY_SETTLE_DEADBAND_M = 0.3
 
         fun wrapWx(wx: Double): Double = wx - floor(wx)
 

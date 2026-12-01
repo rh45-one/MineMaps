@@ -10,6 +10,7 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -1075,6 +1076,81 @@ class LocationSmootherTest {
     }
 
     @Test
+    fun completedSlowApproachGlidesToStopInDirectRouteAndRoadModes() {
+        val tileKey = TileKey(14, 8296, 5636)
+        val coords = intArrayOf(2048, 3500, 2048, 500)
+        val points = GeoTestSupport.mvtPathToLatLngs(tileKey, 4096, coords)
+        val route = RoutePlan(points, emptyList(), GeoTestSupport.polylineTotalLengthM(points), 60.0)
+        val cache = RoadNetworkCache()
+        cache.onTileDecoded(
+            tileKey,
+            TestSupport.tile("transportation", TestSupport.line(coords, mapOf("class" to "primary"))),
+        )
+        fun fixAt(distanceM: Double, speed: Float, timeMs: Long): GpsFix {
+            val (point, heading) = GeoTestSupport.samplePolylineAtMeters(points, 20.0 + distanceM)
+            return GpsFix(point.lat, point.lng, 5f, heading, speed, timeMs)
+        }
+
+        for ((plan, roads) in listOf(null to null, route to null, null to cache)) {
+            val smoother = LocationSmoother()
+            val approachM = if (roads == null) 2.6 else 4.0
+            smoother.onLocationFix(fixAt(0.0, 1f, 0L), routePlan = plan, roadCache = roads)
+            smoother.onLocationFix(fixAt(approachM, 0.55f, 2000L), routePlan = plan, roadCache = roads)
+            val before = smoother.sample(5000L)!!
+            assertFalse(before.isAnimating)
+            assertEquals(0.55f, before.speedMps)
+            assertEquals(plan != null || roads != null, before.snappedToRoad)
+
+            val stop = fixAt(approachM + 2.4, 0f, 5000L)
+            smoother.onLocationFix(stop, routePlan = plan, roadCache = roads)
+            val frames = GeoTestSupport.replay60Hz(smoother, 5000L, 6920L, 16L).map { it.second }
+            assertEquals(before.lat, frames.first().lat, 1e-9)
+            assertTrue(frames.first().isAnimating)
+            for ((prev, next) in frames.zipWithNext()) {
+                assertTrue(next.lat >= prev.lat - 1e-9 && next.lat <= stop.lat + 1e-9)
+                assertTrue(next.speedMps <= prev.speedMps)
+                assertTrue(RouteTracker.metersBetween(prev.lat, prev.lon, next.lat, next.lon) < 0.15)
+            }
+
+            smoother.onLocationFix(fixAt(approachM + 2.7, 0f, 7000L), routePlan = plan, roadCache = roads)
+            val settled = smoother.sample(8000L)!!
+            assertTrue(RouteTracker.metersBetween(stop.lat, stop.lon, settled.lat, settled.lon) < 0.05)
+            assertFalse(settled.isAnimating)
+            assertEquals(0f, settled.speedMps)
+        }
+    }
+
+    @Test
+    fun stopDeadbandAndColdStartDoNotShiftTheStationaryAnchor() {
+        val baseLat = 48.850
+        val lon = 2.300
+        fun fixAt(northM: Double, speed: Float?, timeMs: Long, eastM: Double = 0.0) = GpsFix(
+            baseLat + northM / 110_540.0,
+            lon + eastM / (111_320.0 * cos(Math.toRadians(baseLat))),
+            10f, null, speed, timeMs,
+        )
+
+        val approaching = LocationSmoother()
+        approaching.onLocationFix(fixAt(0.0, 1f, 0L))
+        approaching.onLocationFix(fixAt(2.6, 0.55f, 2000L))
+        val before = approaching.sample(5000L)!!
+        approaching.onLocationFix(fixAt(2.8, 0f, 5000L))
+        val stopped = approaching.sample(5000L)!!
+        assertTrue(RouteTracker.metersBetween(before.lat, before.lon, stopped.lat, stopped.lon) < 0.01)
+        assertFalse(stopped.isAnimating)
+
+        val coldStart = LocationSmoother()
+        coldStart.onLocationFix(fixAt(0.0, null, 0L))
+        for (sec in 1..8) {
+            val jitterM = if (sec % 2 == 0) 1.7 else -1.7
+            coldStart.onLocationFix(fixAt(jitterM, 0.2f, sec * 1000L, -jitterM))
+            val pose = coldStart.sample(sec * 1000L + 900L)!!
+            assertTrue(RouteTracker.metersBetween(baseLat, lon, pose.lat, pose.lon) < 0.01)
+            assertFalse(pose.isAnimating)
+        }
+    }
+
+    @Test
     fun slowRollingStartExitsStationaryPromptlyWhileJitterStaysLocked() {
         val baseLat = 48.8584
         val baseLon = 2.2945
@@ -1189,6 +1265,78 @@ class LocationSmootherTest {
             assertTrue(maxDrift < 2.5, "Cold-start initSpeed=$initSpeed jitter drifted $maxDrift m >= 2.5 m")
             assertFalse(allFrames.last().isAnimating, "Cold-start initSpeed=$initSpeed jitter must idle")
         }
+    }
+
+    @Test
+    fun jitteredCreepMovesPromptlyWithoutLurchingOrRelocking() {
+        val stepMs = 20L
+        val framesPerSecond = (1000L / stepMs).toInt()
+        for ((actualSpeed, reportedSpeed) in listOf(0.8 to 0.8f, 0.8 to null, 1.0 to null)) {
+            for (phase in listOf(1.0, -1.0)) {
+                val smoother = LocationSmoother()
+                val lat = 0.0
+                val startLon = 179.99999
+                val poses = (0..15).flatMap { sec ->
+                    val jitterM = when {
+                        sec <= 2 -> 0.0
+                        sec % 2 == 0 -> phase * 0.35
+                        else -> -phase * 0.35
+                    }
+                    val eastM = (sec - 2).coerceAtLeast(0) * actualSpeed + jitterM
+                    val lon = startLon + eastM / 111_320.0
+                    val speed = if (sec <= 2 && reportedSpeed != null) 0f else reportedSpeed
+                    val nowMs = sec * 1000L
+                    smoother.onLocationFix(
+                        GpsFix(lat + jitterM / 111_320.0, if (lon > 180.0) lon - 360.0 else lon, 20f, null, speed, nowMs),
+                    )
+                    GeoTestSupport.replay60Hz(smoother, nowMs, nowMs + 1000L - stepMs, stepMs).map { it.second }
+                }
+                val label = "actual=$actualSpeed, reported=$reportedSpeed, phase=$phase"
+                fun progressAt(sec: Int): Double {
+                    val pose = poses[sec * framesPerSecond]
+                    return GeoTestSupport.wrappedMetersBetween(lat, startLon, pose.lat, pose.lon)
+                }
+                val deadlineSec = if (actualSpeed == 0.8 && reportedSpeed == null) 8 else 7
+                assertTrue(progressAt(deadlineSec) >= 1.5, "$label: frozen at ${deadlineSec}s")
+                for (sec in 8..13) {
+                    assertTrue(progressAt(sec + 2) - progressAt(sec) >= 0.5, "$label: stalled at ${sec}s")
+                }
+                val maxOneSecondStepM = (framesPerSecond until poses.size).maxOf { i ->
+                    val prev = poses[i - framesPerSecond]
+                    val pose = poses[i]
+                    GeoTestSupport.wrappedMetersBetween(prev.lat, prev.lon, pose.lat, pose.lon)
+                }
+                assertTrue(maxOneSecondStepM < 4.25, "$label: moved $maxOneSecondStepM m in one second")
+            }
+        }
+    }
+
+    @Test
+    fun missingSpeedJitterStaysLockedWithoutSustainedOutwardProgress() {
+        val lat = 48.8584
+        val lon = 2.2945
+        val mPerDegLon = 111_320.0 * cos(Math.toRadians(lat))
+        fun fixAt(sec: Int, eastM: Double, northM: Double, bearing: Float? = null) =
+            GpsFix(lat + northM / 110_540.0, lon + eastM / mPerDegLon, 20f, bearing, null, sec * 1000L)
+        fun checkJitter(fixes: List<GpsFix>, driftLimitM: Double) {
+            val smoother = LocationSmoother()
+            for ((sec, fix) in fixes.withIndex()) {
+                smoother.onLocationFix(fix)
+                val pose = smoother.sample(fix.timestampMs + 900L)!!
+                assertTrue(RouteTracker.metersBetween(lat, lon, pose.lat, pose.lon) < driftLimitM)
+                if (sec >= 6) assertFalse(pose.isAnimating, "Stationary jitter restarted animation at ${sec}s")
+            }
+        }
+
+        val random = Random(42)
+        val randomJitter = List(121) { sec ->
+            val angle = random.nextDouble() * 2.0 * PI
+            val distanceM = random.nextDouble() * 1.4
+            fixAt(sec, distanceM * cos(angle), distanceM * sin(angle), (random.nextDouble() * 360.0).toFloat())
+        }
+        checkJitter(randomJitter, 1.5)
+        val oscillatingJitter = listOf(0.0, 0.0, 0.0, 1.8, 0.4, 2.0, 0.4, 2.1, 0.5, 2.0, 0.4, 2.1, 0.5)
+        checkJitter(oscillatingJitter.mapIndexed { sec, northM -> fixAt(sec, 0.0, northM) }, 0.01)
     }
 
     @Test
@@ -1347,4 +1495,3 @@ class LocationSmootherTest {
         assertNull(idx.snapLocal(Double.NaN, 2.30, 50.0))
     }
 }
-
