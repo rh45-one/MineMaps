@@ -997,10 +997,17 @@ class LocationSmootherTest {
             val recoveredFrames = frames.filter { it.first in 1300L..5000L }
             assertTrue(recoveredFrames.isNotEmpty())
             for ((t, p) in recoveredFrames) {
-                val hErr = abs(GeoTestSupport.shortestAngleDeltaDeg(135f, p.headingDeg))
-                assertTrue(hErr < 40.0, "Shallow 25-deg Figure-8 failed recovery at t=$t: heading=${p.headingDeg}")
+                if (t >= 1750L) {
+                    val hErr = abs(GeoTestSupport.shortestAngleDeltaDeg(135f, p.headingDeg))
+                    assertTrue(hErr < 40.0, "Shallow 25-deg Figure-8 failed recovery at t=$t: heading=${p.headingDeg}")
+                }
                 val xte = GeoTestSupport.pointToPolylineDistM(p.lat, p.lon, leg1)
                 assertTrue(xte < 8.0, "Shallow 25-deg Figure-8 XTE $xte m >= 8.0 m at t=$t")
+            }
+            val recoveryTurn = frames.filter { it.first in 1000L..1750L }
+            for (i in 1 until recoveryTurn.size) {
+                val step = abs(GeoTestSupport.shortestAngleDeltaDeg(recoveryTurn[i - 1].second.headingDeg, recoveryTurn[i].second.headingDeg))
+                assertTrue(step <= 8.0, "Shallow 25-deg Figure-8 heading step $step deg > 8.0 deg")
             }
         }
 
@@ -1271,33 +1278,49 @@ class LocationSmootherTest {
     fun jitteredCreepMovesPromptlyWithoutLurchingOrRelocking() {
         val stepMs = 20L
         val framesPerSecond = (1000L / stepMs).toInt()
-        for ((actualSpeed, reportedSpeed) in listOf(0.8 to 0.8f, 0.8 to null, 1.0 to null)) {
+        data class CreepCase(
+            val actualSpeed: Double,
+            val reportedSpeed: Float?,
+            val jitterAmpM: Double,
+            val pollIntervalMs: Long,
+        )
+        val cases = listOf(
+            CreepCase(0.8, 0.8f, 0.35, 1000L),
+            CreepCase(0.8, null, 0.35, 1000L),
+            CreepCase(1.0, null, 0.35, 1000L),
+            CreepCase(0.8, 0.8f, 0.45, 1000L),
+            CreepCase(0.8, null, 0.35, 500L),
+        )
+        for (c in cases) {
             for (phase in listOf(1.0, -1.0)) {
                 val smoother = LocationSmoother()
                 val lat = 0.0
                 val startLon = 179.99999
-                val poses = (0..15).flatMap { sec ->
+                val totalPolls = (15_000L / c.pollIntervalMs).toInt()
+                val stationaryPolls = (2_000L / c.pollIntervalMs).toInt()
+                val poses = (0..totalPolls).flatMap { poll ->
                     val jitterM = when {
-                        sec <= 2 -> 0.0
-                        sec % 2 == 0 -> phase * 0.35
-                        else -> -phase * 0.35
+                        poll <= stationaryPolls -> 0.0
+                        poll % 2 == 0 -> phase * c.jitterAmpM
+                        else -> -phase * c.jitterAmpM
                     }
-                    val eastM = (sec - 2).coerceAtLeast(0) * actualSpeed + jitterM
+                    val elapsedMoveSec = ((poll - stationaryPolls).coerceAtLeast(0) * c.pollIntervalMs) / 1000.0
+                    val eastM = elapsedMoveSec * c.actualSpeed + jitterM
                     val lon = startLon + eastM / 111_320.0
-                    val speed = if (sec <= 2 && reportedSpeed != null) 0f else reportedSpeed
-                    val nowMs = sec * 1000L
+                    val speed = if (poll <= stationaryPolls && c.reportedSpeed != null) 0f else c.reportedSpeed
+                    val nowMs = poll * c.pollIntervalMs
                     smoother.onLocationFix(
                         GpsFix(lat + jitterM / 111_320.0, if (lon > 180.0) lon - 360.0 else lon, 20f, null, speed, nowMs),
                     )
-                    GeoTestSupport.replay60Hz(smoother, nowMs, nowMs + 1000L - stepMs, stepMs).map { it.second }
+                    GeoTestSupport.replay60Hz(smoother, nowMs, nowMs + c.pollIntervalMs - stepMs, stepMs).map { it.second }
                 }
-                val label = "actual=$actualSpeed, reported=$reportedSpeed, phase=$phase"
+                val label = "actual=${c.actualSpeed}, reported=${c.reportedSpeed}, jitter=${c.jitterAmpM}, dt=${c.pollIntervalMs}, phase=$phase"
                 fun progressAt(sec: Int): Double {
                     val pose = poses[sec * framesPerSecond]
                     return GeoTestSupport.wrappedMetersBetween(lat, startLon, pose.lat, pose.lon)
                 }
-                val deadlineSec = if (actualSpeed == 0.8 && reportedSpeed == null) 8 else 7
-                assertTrue(progressAt(deadlineSec) >= 1.5, "$label: frozen at ${deadlineSec}s")
+                val deadlineSec = 7
+                assertTrue(progressAt(deadlineSec) >= 1.5, "$label: frozen at ${deadlineSec}s (${progressAt(deadlineSec)} m)")
                 for (sec in 8..13) {
                     assertTrue(progressAt(sec + 2) - progressAt(sec) >= 0.5, "$label: stalled at ${sec}s")
                 }
@@ -1306,7 +1329,7 @@ class LocationSmootherTest {
                     val pose = poses[i]
                     GeoTestSupport.wrappedMetersBetween(prev.lat, prev.lon, pose.lat, pose.lon)
                 }
-                assertTrue(maxOneSecondStepM < 4.25, "$label: moved $maxOneSecondStepM m in one second")
+                assertTrue(maxOneSecondStepM < 3.5, "$label: moved $maxOneSecondStepM m in one second")
             }
         }
     }
@@ -1318,13 +1341,14 @@ class LocationSmootherTest {
         val mPerDegLon = 111_320.0 * cos(Math.toRadians(lat))
         fun fixAt(sec: Int, eastM: Double, northM: Double, bearing: Float? = null) =
             GpsFix(lat + northM / 110_540.0, lon + eastM / mPerDegLon, 20f, bearing, null, sec * 1000L)
-        fun checkJitter(fixes: List<GpsFix>, driftLimitM: Double) {
+        fun checkJitter(fixes: List<GpsFix>, driftLimitM: Double, minSettleSec: Int = 6, label: String = "") {
             val smoother = LocationSmoother()
             for ((sec, fix) in fixes.withIndex()) {
                 smoother.onLocationFix(fix)
                 val pose = smoother.sample(fix.timestampMs + 900L)!!
-                assertTrue(RouteTracker.metersBetween(lat, lon, pose.lat, pose.lon) < driftLimitM)
-                if (sec >= 6) assertFalse(pose.isAnimating, "Stationary jitter restarted animation at ${sec}s")
+                val drift = RouteTracker.metersBetween(lat, lon, pose.lat, pose.lon)
+                assertTrue(drift <= driftLimitM, "$label sec=$sec drift $drift m > $driftLimitM m")
+                if (sec >= minSettleSec) assertFalse(pose.isAnimating, "$label stationary jitter restarted animation at ${sec}s")
             }
         }
 
@@ -1334,7 +1358,18 @@ class LocationSmootherTest {
             val distanceM = random.nextDouble() * 1.4
             fixAt(sec, distanceM * cos(angle), distanceM * sin(angle), (random.nextDouble() * 360.0).toFloat())
         }
-        checkJitter(randomJitter, 1.5)
+        checkJitter(randomJitter, 1.5, minSettleSec = 6, label = "seed=42")
+
+        for (seed in 1..50) {
+            val rng = Random(seed)
+            val seq = List(121) { sec ->
+                val angle = rng.nextDouble() * 2.0 * PI
+                val distanceM = rng.nextDouble() * 1.4
+                fixAt(sec, distanceM * cos(angle), distanceM * sin(angle), (rng.nextDouble() * 360.0).toFloat())
+            }
+            checkJitter(seq, 1.5, minSettleSec = 15, label = "seed=$seed")
+        }
+
         val oscillatingJitter = listOf(0.0, 0.0, 0.0, 1.8, 0.4, 2.0, 0.4, 2.1, 0.5, 2.0, 0.4, 2.1, 0.5)
         checkJitter(oscillatingJitter.mapIndexed { sec, northM -> fixAt(sec, 0.0, northM) }, 0.01)
     }
@@ -1493,5 +1528,195 @@ class LocationSmootherTest {
         assertNull(idx.snapGlobal(95.0, 2.30))
         assertNull(idx.snapGlobal(48.85, 185.0))
         assertNull(idx.snapLocal(Double.NaN, 2.30, 50.0))
+    }
+
+    @Test
+    fun coldStartEmaBlendsSmoothlyOnShortFirstDeltaAndAdaptsToHighRate() {
+        val baseLat = 48.850
+        val lon = 2.300
+        val mPerDegLat = 110_540.0
+
+        // Subcase A: 560 ms warmup delta before 30 m jump followed by 1 Hz 12 m segments (f3_t1_03 kinematics)
+        val smootherA = LocationSmoother()
+        val scheduleA = listOf(
+            0L to 0.0,
+            560L to 30.0,
+            1560L to 42.0,
+            2560L to 54.0,
+            3560L to 66.0,
+        )
+        smootherA.onLocationFix(GpsFix(baseLat, lon, 5f, 0f, 12f, 0L), nowMs = 0L)
+        val framesA = ArrayList<Pair<Long, SmoothedPose>>()
+        for (k in 1 until scheduleA.size) {
+            val prevT = scheduleA[k - 1].first
+            val (tMs, northM) = scheduleA[k]
+            framesA.addAll(GeoTestSupport.replay60Hz(smootherA, prevT, tMs - 16L, 16L))
+            smootherA.onLocationFix(
+                GpsFix(baseLat + northM / mPerDegLat, lon, 5f, 0f, 12f, tMs),
+                nowMs = tMs,
+            )
+        }
+        framesA.addAll(GeoTestSupport.replay60Hz(smootherA, 3560L, 5000L, 16L))
+
+        val movingSteps = (1 until framesA.size).map { i ->
+            RouteTracker.metersBetween(
+                framesA[i - 1].second.lat,
+                framesA[i - 1].second.lon,
+                framesA[i].second.lat,
+                framesA[i].second.lon,
+            )
+        }.filter { it > 0.02 }.sorted()
+        assertTrue(movingSteps.isNotEmpty())
+        val medianStep = movingSteps[movingSteps.size / 2]
+        val maxStep = movingSteps.last()
+        assertTrue(maxStep < 0.60, "560 ms first-delta max step $maxStep m >= 0.60 m (expected blended EMA, not cold-start snap)")
+        assertTrue(maxStep <= 3.0 * medianStep, "Max step $maxStep m exceeded 3.0 * median $medianStep m")
+
+        // Subcase B: Steady 5 Hz stream (200 ms polls) still adapts cadence down promptly
+        val smootherB = LocationSmoother()
+        smootherB.onLocationFix(GpsFix(baseLat, lon, 5f, 0f, 15f, 0L), nowMs = 0L)
+        for (i in 1..15) {
+            val tMs = i * 200L
+            GeoTestSupport.replay60Hz(smootherB, (i - 1) * 200L, tMs - 16L, 16L)
+            smootherB.onLocationFix(
+                GpsFix(baseLat + (i * 3.0) / mPerDegLat, lon, 5f, 0f, 15f, tMs),
+                nowMs = tMs,
+            )
+        }
+        val atEndOfStream = smootherB.sample(3000L)!!
+        val lagAtEnd = RouteTracker.metersBetween(
+            atEndOfStream.lat,
+            atEndOfStream.lon,
+            baseLat + 45.0 / mPerDegLat,
+            lon,
+        )
+        assertTrue(lagAtEnd < 7.5, "5 Hz stream lag $lagAtEnd m >= 7.5 m (EMA failed to adapt down)")
+        val settled = GeoTestSupport.replay60Hz(smootherB, 3000L, 4200L, 16L).last().second
+        assertFalse(settled.isAnimating)
+    }
+
+    @Test
+    fun ninetyDegreeOffRouteTurnReleasesImmediatelyWithoutRubberBandFreeze() {
+        val baseLat = 48.850
+        val baseLon = 2.300
+        val mPerDegLat = 110_540.0
+        val mPerDegLon = 111_320.0 * cos(Math.toRadians(baseLat))
+        fun pt(eastM: Double, northM: Double) =
+            LatLng(baseLat + northM / mPerDegLat, baseLon + eastM / mPerDegLon)
+
+        val northRoute = listOf(pt(0.0, 0.0), pt(0.0, 30.0), pt(0.0, 60.0))
+        val plan = RoutePlan(northRoute, emptyList(), GeoTestSupport.polylineTotalLengthM(northRoute), 10.0)
+        val smoother = LocationSmoother()
+
+        val fixes = listOf(
+            GpsFix(pt(0.0, 0.0).lat, pt(0.0, 0.0).lng, 4f, 0f, 12f, 0L),
+            GpsFix(pt(0.0, 15.0).lat, pt(0.0, 15.0).lng, 4f, 0f, 12f, 1000L),
+            GpsFix(pt(0.0, 30.0).lat, pt(0.0, 30.0).lng, 4f, 0f, 12f, 2000L),
+            GpsFix(pt(16.0, 30.0).lat, pt(16.0, 30.0).lng, 4f, 90f, 12f, 3000L),
+            GpsFix(pt(32.0, 30.0).lat, pt(32.0, 30.0).lng, 4f, 90f, 12f, 4000L),
+            GpsFix(pt(48.0, 30.0).lat, pt(48.0, 30.0).lng, 4f, 90f, 12f, 5000L),
+            GpsFix(pt(64.0, 30.0).lat, pt(64.0, 30.0).lng, 4f, 90f, 12f, 6000L),
+        )
+
+        smoother.onLocationFix(fixes[0], routePlan = plan, nowMs = 0L)
+        val frames = ArrayList<Pair<Long, SmoothedPose>>()
+        for (k in 1 until fixes.size) {
+            frames.addAll(GeoTestSupport.replay60Hz(smoother, fixes[k - 1].timestampMs, fixes[k].timestampMs - 16L, 16L))
+            smoother.onLocationFix(fixes[k], routePlan = plan, nowMs = fixes[k].timestampMs)
+        }
+        frames.addAll(GeoTestSupport.replay60Hz(smoother, 6000L, 7500L, 16L))
+
+        val firstOffRouteFrame = frames.first { it.first >= 3000L }.second
+        assertFalse(firstOffRouteFrame.snappedToRoad, "90-deg off-route fix at 16 m must release snap immediately")
+        val at4000 = frames.first { it.first >= 4000L }.second
+        val eastProgressBy4s = RouteTracker.metersBetween(baseLat + 30.0 / mPerDegLat, baseLon, at4000.lat, at4000.lon)
+        assertTrue(eastProgressBy4s >= 8.0, "Arrow held frozen on route during 90-deg turn: moved only $eastProgressBy4s m East by 4 s")
+
+        val movingSteps = (1 until frames.size).map { i ->
+            RouteTracker.metersBetween(
+                frames[i - 1].second.lat,
+                frames[i - 1].second.lon,
+                frames[i].second.lat,
+                frames[i].second.lon,
+            )
+        }.filter { it > 0.02 }.sorted()
+        val medianStep = movingSteps[movingSteps.size / 2]
+        val maxStep = movingSteps.last()
+        assertTrue(maxStep <= 3.0 * medianStep, "90-deg off-route max step $maxStep m > 3.0 * median $medianStep m")
+    }
+
+    @Test
+    fun largeStationaryToDrivingTurnMaintainsSmoothAngularStepAt60Hz() {
+        val baseLat = 48.855
+        val baseLon = 2.295
+        val mPerDegLat = 110_540.0
+        val mPerDegLon = 111_320.0 * cos(Math.toRadians(baseLat))
+
+        // Subcase A: 270 -> 20 deg (+110 deg clockwise) stationary-to-driving turn (f4_t2_02)
+        run {
+            val smoother = LocationSmoother()
+            smoother.onLocationFix(
+                GpsFix(baseLat, baseLon, 5f, null, 0f, 0L),
+                deviceHeadingDeg = 270f,
+                nowMs = 0L,
+            )
+            val preFrames = GeoTestSupport.replay60Hz(smoother, 0L, 544L, 16L)
+            assertEquals(270f, preFrames.last().second.headingDeg, 0.5f)
+
+            val rad20 = Math.toRadians(20.0)
+            val p1Lat = baseLat + (10.0 * cos(rad20)) / mPerDegLat
+            val p1Lon = baseLon + (10.0 * sin(rad20)) / mPerDegLon
+            smoother.onLocationFix(
+                GpsFix(p1Lat, p1Lon, 5f, 20f, 8f, 560L),
+                deviceHeadingDeg = 270f,
+                nowMs = 560L,
+            )
+            val turnFrames = GeoTestSupport.replay60Hz(smoother, 560L, 2200L, 16L)
+
+            var maxStepDeg = 0.0
+            for (i in turnFrames.indices) {
+                val h = turnFrames[i].second.headingDeg
+                assertTrue(h >= 269f || h <= 21f, "110-deg turn went the long way at t=${turnFrames[i].first}: $h")
+                if (i > 0) {
+                    val stepDeg = abs(GeoTestSupport.shortestAngleDeltaDeg(turnFrames[i - 1].second.headingDeg, h))
+                    if (stepDeg > maxStepDeg) maxStepDeg = stepDeg
+                }
+            }
+            assertTrue(maxStepDeg <= 8.0, "60 Hz heading step $maxStepDeg deg exceeded 8.0 deg")
+            assertEquals(20f, turnFrames.last().second.headingDeg, 1.0f)
+            assertFalse(turnFrames.last().second.isAnimating)
+        }
+
+        // Subcase B: 180 -> 0 deg stationary-to-driving turn onto an active RoutePlan
+        run {
+            val routePts = listOf(
+                LatLng(baseLat, baseLon),
+                LatLng(baseLat + 50.0 / mPerDegLat, baseLon),
+            )
+            val plan = RoutePlan(routePts, emptyList(), 50.0, 6.0)
+            val smoother = LocationSmoother()
+            smoother.onLocationFix(
+                GpsFix(baseLat, baseLon, 5f, null, 0f, 0L),
+                routePlan = plan,
+                deviceHeadingDeg = 180f,
+                nowMs = 0L,
+            )
+            GeoTestSupport.replay60Hz(smoother, 0L, 544L, 16L)
+            smoother.onLocationFix(
+                GpsFix(baseLat + 10.0 / mPerDegLat, baseLon, 5f, 0f, 9f, 560L),
+                routePlan = plan,
+                deviceHeadingDeg = 180f,
+                nowMs = 560L,
+            )
+            val frames = GeoTestSupport.replay60Hz(smoother, 560L, 2600L, 16L)
+            var maxStepDeg = 0.0
+            for (i in 1 until frames.size) {
+                val stepDeg = abs(GeoTestSupport.shortestAngleDeltaDeg(frames[i - 1].second.headingDeg, frames[i].second.headingDeg))
+                if (stepDeg > maxStepDeg) maxStepDeg = stepDeg
+            }
+            assertTrue(maxStepDeg <= 8.0, "180-deg route-start heading step $maxStepDeg deg exceeded 8.0 deg")
+            assertEquals(0f, frames.last().second.headingDeg, 1.0f)
+            assertFalse(frames.last().second.isAnimating)
+        }
     }
 }
