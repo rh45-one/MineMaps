@@ -2,8 +2,9 @@ package app.minemaps.car
 
 import android.graphics.Rect
 import android.os.Handler
-import android.util.Log
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import androidx.car.app.CarContext
 import androidx.car.app.SurfaceCallback
 import androidx.car.app.SurfaceContainer
@@ -11,13 +12,19 @@ import app.minemaps.AppContainer
 import app.minemaps.data.Camera
 import app.minemaps.data.SavedPlace
 import app.minemaps.engine.data.NetState
+import app.minemaps.engine.geo.AngleMath
+import app.minemaps.engine.geo.GpsFix
 import app.minemaps.engine.geo.LatLng
+import app.minemaps.engine.geo.LocationSmoother
 import app.minemaps.engine.geo.Mercator
+import app.minemaps.engine.geo.PointD
+import app.minemaps.engine.geo.SmoothedPose
 import app.minemaps.engine.geo.Viewport
+import app.minemaps.engine.labels.NameResolver
 import app.minemaps.engine.layout.RenderProfile
+import app.minemaps.engine.routing.RouteTracker
 import app.minemaps.location.LocationState
 import app.minemaps.location.LocationStatus
-import app.minemaps.engine.labels.NameResolver
 import app.minemaps.map.Bookmark
 import app.minemaps.map.MapOverlays
 import app.minemaps.map.MapRenderer
@@ -30,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
@@ -64,6 +72,7 @@ class CarMapController(
     private val carContext: CarContext,
     private val container: AppContainer,
     private val scope: CoroutineScope,
+    private val clockMs: () -> Long = SystemClock::uptimeMillis,
 ) : SurfaceCallback, CarMapActions {
     override val following = MutableStateFlow(false)
     override val networkState = MutableStateFlow(NetState.OK)
@@ -87,32 +96,33 @@ class CarMapController(
     private var pitch = 0f
 
     private class Anim(
-        val startNs: Long,
-        val durNs: Long,
-        val fromX: Double,
-        val fromY: Double,
-        val fromZ: Double,
-        val toX: Double,
-        val toY: Double,
-        val toZ: Double,
-        val fromB: Double = 0.0,
-        val toB: Double = 0.0,
-        val fromP: Float = 0f,
-        val toP: Float = 0f,
+        val startMs: Long,
+        val durationMs: Long,
+        val fromCenter: PointD?,
+        // Recenter blends toward the live follow center instead of a fixed destination.
+        val fixedCenter: PointD?,
+        val fromZoom: Double,
+        val toZoom: Double,
     )
 
+    private class HeadingEntry(val startMs: Long, val offsetDeg: Double)
+
     private var anim: Anim? = null
+    private var headingEntry: HeadingEntry? = null
+    private var followZoom: Double? = null
     private var flingVx = 0.0
     private var flingVy = 0.0
-    private var lastFrameNs = 0L
+    private var lastFrameMs: Long? = null
 
-    private var location = LocationState(null, LocationStatus.SEARCHING)
-    private var deviceHeading: Float? = null
+    private val smoother = LocationSmoother()
+    private var lastFix: GpsFix? = null
+    private var lastRenderedPlayer: PlayerMarker? = null
     private var savedPlaces: List<SavedPlace> = emptyList()
     private var night = carContext.isDarkMode
     private var released = false
     private var frameQueued = false
     private var collectJob: Job? = null
+    private var rendererJob: Job? = null
     private var persistJob: Job? = null
     private var lastPersisted: Camera? = null
     @Volatile
@@ -128,20 +138,26 @@ class CarMapController(
 
     @Volatile
     private var arrowColor: Int = app.minemaps.data.ArrowColors.DEFAULT
-    private var gotFix = false
+    @Volatile
     private var cameraLoaded = false
     private var dynamicZoom = true
     private var showTraffic = true
     private var showRoadAlerts = true
-    private var lastManualRecenterMs = 0L
-    private var lastRoadProbeMs = 0L
+    private var lastManualZoomMs: Long? = null
+    private var lastRoadProbeMs: Long? = null
     private var detectedRoadClass: String? = null
-    private var lastDrawNs = 0L
+    private var lastDrawMs: Long? = null
 
     private val frameRunnable = Runnable {
         frameQueued = false
-        if (!released) renderFrame(System.nanoTime())
+        if (canDraw()) renderFrame(clockMs()) else lastFrameMs = null
     }
+
+    internal fun viewportForTest(): Viewport? = viewport()
+
+    internal fun playerMarkerForTest(): PlayerMarker? = lastRenderedPlayer
+
+    internal fun isFrameLoopActiveForTest(): Boolean = frameQueued
 
     init {
         following.value = container.location.hasPermission()
@@ -158,15 +174,12 @@ class CarMapController(
         }
     }
 
-    private var creatingRenderer = false
-
     private fun ensureRenderer() {
-        if (renderer != null || creatingRenderer || released) return
-        val dpi = surface?.dpi ?: return
-        creatingRenderer = true
-        scope.launch {
+        if (rendererJob != null || released) return
+        val initialSurface = surface ?: return
+        rendererJob = scope.launch {
             val engine = container.engine.await()
-            if (released) return@launch
+            val dpi = (surface ?: initialSurface).dpi.takeIf { it > 0 } ?: DEFAULT_DPI
             val density = dpi / 160f
             val r = MapRenderer(engine, RenderProfile.CAR, density, max(1f, density), texturePack) { requestRender() }
             r.arrowColor = arrowColor
@@ -174,16 +187,17 @@ class CarMapController(
             r.showStreetNames = showStreetNames
             container.register(r)
             renderer = r
+            lastFix?.let { engine.ensureRoadTile(Mercator.lonToX(it.lon), Mercator.latToY(it.lat)) }
             launch { r.networkState.collect { networkState.value = it } }
             launch { engine.packRevision.collect { r.pack = texturePack } }
             requestRender()
         }
     }
 
-    @Volatile
     private var sessionActive = true
 
     fun onSessionStarted() {
+        if (released) return
         sessionActive = true
         collectJob?.cancel()
         collectJob = scope.launch {
@@ -192,14 +206,10 @@ class CarMapController(
             }
             launch {
                 container.location.headingDeg.collect { next ->
-                    val prev = deviceHeading
-                    val speed = location.location?.let { if (it.hasSpeed()) it.speed else 0f } ?: 0f
-                    if (next != null && speed <= 2.5f && (prev == null || kotlin.math.abs(app.minemaps.location.LocationRepository.shortestAngleDelta(prev, next)) >= 1.5f)) {
-                        deviceHeading = next
-                        requestRender()
-                    } else if (prev == null && next != null) {
-                        deviceHeading = next
-                    }
+                    if (next == null || !next.isFinite()) return@collect
+                    val now = clockMs()
+                    smoother.onDeviceHeading(next, now)
+                    if (!frameQueued && canDraw() && smoother.sample(now)?.isAnimating == true) requestRender()
                 }
             }
             launch {
@@ -245,13 +255,13 @@ class CarMapController(
 
     fun onSessionStopped() {
         sessionActive = false
-        frameQueued = false
-        main.removeCallbacks(frameRunnable)
+        stopFrames()
         collectJob?.cancel()
         collectJob = null
     }
 
     fun onNightChanged(dark: Boolean) {
+        if (released) return
         night = dark
         requestRender()
     }
@@ -259,8 +269,14 @@ class CarMapController(
     fun release() {
         Log.d(TAG, "release")
         released = true
-        main.removeCallbacks(frameRunnable)
+        stopFrames()
+        stopMotion()
+        headingEntry = null
+        smoother.reset()
+        lastFix = null
+        lastRenderedPlayer = null
         collectJob?.cancel()
+        rendererJob?.cancel()
         persistJob?.cancel()
         surface = null
         renderer?.close()
@@ -268,61 +284,92 @@ class CarMapController(
     }
 
     private fun onLocation(state: LocationState) {
-        val first = !gotFix && state.location != null
-        location = state
-        val l = state.location?.takeIf { it.latitude.isFinite() && it.longitude.isFinite() }
-        if (l != null) {
-            gotFix = true
-            if (following.value) {
-                val now = System.currentTimeMillis()
-                var targetZ = if (first && zoom < 14.0) FOLLOW_ZOOM else zoom
-                if (dynamicZoom && l.hasSpeed() && l.speed >= 1.5f && now - lastManualRecenterMs > 12_000L) {
-                    if (now - lastRoadProbeMs > 5_000L) {
-                        lastRoadProbeMs = now
-                        val wx = Mercator.lonToX(l.longitude)
-                        val wy = Mercator.latToY(l.latitude)
-                        scope.launch {
-                            detectedRoadClass = runCatching { renderer?.inspect(wx - Math.floor(wx), wy, 17.0)?.roadClass }.getOrNull()
-                        }
-                    }
-                    app.minemaps.engine.routing.RouteTracker.targetDrivingZoom(l.speed, detectedRoadClass)?.let { dynZ ->
-                        if (kotlin.math.abs(zoom - dynZ) >= 0.35) targetZ = dynZ
-                    }
+        if (released) return
+        val l = state.location
+        if (state.status == LocationStatus.NO_PERMISSION || l == null ||
+            l.latitude !in -90.0..90.0 || l.longitude !in -180.0..180.0
+        ) {
+            if (lastFix != null || lastRenderedPlayer != null) {
+                lastFix = null
+                lastRenderedPlayer = null
+                smoother.reset()
+                headingEntry = null
+                requestRender()
+            }
+            return
+        }
+
+        val fix = GpsFix(
+            lat = l.latitude,
+            lon = l.longitude,
+            accuracyM = if (l.hasAccuracy()) l.accuracy else 0f,
+            bearingDeg = l.bearing.takeIf { l.hasBearing() && it.isFinite() },
+            speedMps = l.speed.takeIf { l.hasSpeed() && it.isFinite() && it >= 0f },
+            timestampMs = l.elapsedRealtimeNanos / 1_000_000L,
+        )
+        // The shared flow can replay a fix when the session restarts or the provider status changes.
+        if (fix == lastFix) return
+        val first = lastFix == null
+        lastFix = fix
+        val now = clockMs()
+        val wx = Mercator.lonToX(fix.lon)
+        val wy = Mercator.latToY(fix.lat)
+        val engine = renderer?.engine
+        engine?.ensureRoadTile(wx, wy)
+        val before = if (following.value && anim?.fromCenter != null) smoother.sample(now) else null
+        smoother.onLocationFix(
+            fix = if (fix.timestampMs > 0L) fix else fix.copy(timestampMs = SystemClock.elapsedRealtime()),
+            routePlan = container.navigation.activePlan.value,
+            roadCache = engine?.roadCache,
+            deviceHeadingDeg = container.location.headingDeg.value,
+            nowMs = now,
+        )
+        if (before != null) {
+            val after = smoother.sample(now)
+            if (after != null && !after.isAnimating) {
+                // A glide starts at the same position; a teleport moves the pose at this instant.
+                val lon = before.lon + AngleMath.shortestDeltaDeg(before.lon, after.lon)
+                if (RouteTracker.metersBetween(before.lat, before.lon, after.lat, lon) > 1.0) {
+                    anim = null
+                    headingEntry = HeadingEntry(now, 0.0)
                 }
-                val navMode = activeRoute != null || (l.hasSpeed() && l.speed >= 2.0f)
-                val targetB = when {
-                    navMode && l.hasSpeed() && l.speed > 2.0f && l.hasBearing() -> l.bearing.toDouble()
-                    navMode && deviceHeading != null -> deviceHeading!!.toDouble()
-                    else -> bearing
-                }
-                val targetP = if (navMode && targetZ >= 15.2) 38f else 0f
-                val pwx = Mercator.lonToX(l.longitude)
-                val pwy = Mercator.latToY(l.latitude)
-                val hPx = activeArea()?.height()?.takeIf { it > 0 } ?: surface?.height?.takeIf { it > 0 } ?: 600
-                val pr = max(1f, (surface?.dpi ?: DEFAULT_DPI) / 160f)
-                val center = if (navMode && targetZ >= 15.2) {
-                    Viewport.forwardLookCenter(pwx, pwy, targetZ, hPx, pr, targetB, 0.16)
-                } else {
-                    app.minemaps.engine.geo.PointD(pwx, pwy)
-                }
-                animateTo(center.x, center.y, targetZ, 500L, targetB, targetP)
             }
         }
+        if (following.value) {
+            cameraLoaded = true
+            if (first && (followZoom ?: zoom) < 14.0) followZoom = FOLLOW_ZOOM
+            fix.speedMps?.let { updateDrivingZoom(it, wx, wy, now) }
+        }
         requestRender()
+    }
+
+    private fun updateDrivingZoom(speed: Float, wx: Double, wy: Double, now: Long) {
+        if (!dynamicZoom || speed < 1.5f || lastManualZoomMs?.let { now - it <= 12_000L } == true) return
+        val r = renderer
+        if (r != null && lastRoadProbeMs?.let { now - it <= 5_000L } != true) {
+            lastRoadProbeMs = now
+            scope.launch {
+                detectedRoadClass = runCatching { r.inspect(wrap(wx), wy, 17.0)?.roadClass }.getOrNull()
+            }
+        }
+        RouteTracker.targetDrivingZoom(speed, detectedRoadClass)?.let { target ->
+            if (abs((followZoom ?: zoom) - target) >= 0.35) followZoom = target.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        }
     }
 
     private fun camera() = Camera(Mercator.yToLat(cy), Mercator.xToLon(cx), zoom, bearing)
 
     private fun wrap(x: Double) = x - Math.floor(x)
 
-    private fun animateTo(tx: Double, ty: Double, tz: Double, durationMs: Long = 500L, tb: Double = bearing, tp: Float = pitch) {
-        if (!tx.isFinite() || !ty.isFinite() || !tz.isFinite()) return
+    private fun animateTo(to: PointD?, tz: Double, durationMs: Long, moveCenter: Boolean = true) {
+        if (released) return
         cameraLoaded = true
-        var dx = tx - cx
-        if (dx > 0.5) dx -= 1.0 else if (dx < -0.5) dx += 1.0
-        var db = (tb - bearing) % 360.0
-        if (db > 180.0) db -= 360.0 else if (db <= -180.0) db += 360.0
-        anim = Anim(System.nanoTime(), durationMs * 1_000_000L, cx, cy, zoom, cx + dx, ty.coerceIn(0.0, 1.0), tz.coerceIn(MIN_ZOOM, MAX_ZOOM), bearing, bearing + db, pitch, tp)
+        stopMotion()
+        val from = if (moveCenter) PointD(cx, cy) else null
+        val targetZoom = tz.coerceIn(MIN_ZOOM, MAX_ZOOM)
+        if (targetZoom != zoom || to != from) {
+            anim = Anim(clockMs(), durationMs, from, to, zoom, targetZoom)
+        }
         requestRender()
     }
 
@@ -331,26 +378,34 @@ class CarMapController(
     override fun zoomOut() = zoomBy(-1.0)
 
     private fun zoomBy(delta: Double) {
-        val target = (anim?.toZ ?: zoom) + delta
-        animateTo(anim?.toX ?: cx, anim?.toY ?: cy, target, 300L)
+        if (released) return
+        if (following.value) {
+            val target = ((followZoom ?: zoom) + delta).coerceIn(MIN_ZOOM, MAX_ZOOM)
+            followZoom = target
+            lastManualZoomMs = clockMs()
+            animateTo(null, target, 300L, moveCenter = anim?.fromCenter != null)
+        } else {
+            animateTo(anim?.fixedCenter ?: PointD(cx, cy), (anim?.toZoom ?: zoom) + delta, 300L)
+        }
     }
 
     override fun recenter() {
+        if (released) return
         val wasFollowing = following.value
         following.value = true
-        val l = location.location
         val targetZ = if (wasFollowing) {
-            lastManualRecenterMs = System.currentTimeMillis()
-            app.minemaps.engine.routing.RouteTracker.nextRecenterZoom(zoom)
+            lastManualZoomMs = clockMs()
+            RouteTracker.nextRecenterZoom(followZoom ?: zoom)
         } else {
             if (zoom < 14.0) FOLLOW_ZOOM else zoom
         }
-        if (l != null) {
-            animateTo(Mercator.lonToX(l.longitude), Mercator.latToY(l.latitude), targetZ)
-        } else if (wasFollowing) {
-            animateTo(cx, cy, targetZ, 300L)
+        followZoom = targetZ
+        if (lastFix != null || targetZ != zoom) {
+            animateTo(null, targetZ, if (wasFollowing) 300L else 420L, moveCenter = !wasFollowing || anim?.fromCenter != null)
+        } else {
+            stopMotion()
+            requestRender()
         }
-        requestRender()
     }
 
     override fun toggleStreetNames() {
@@ -366,23 +421,24 @@ class CarMapController(
     }
 
     override fun showPlace(lat: Double, lon: Double, title: String) {
-        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return
+        if (released || !lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return
         searchPin = LatLng(lat, lon)
-        following.value = false
-        animateTo(Mercator.lonToX(lon), Mercator.latToY(lat), FOLLOW_ZOOM, 700L)
+        leaveFollow()
+        animateTo(PointD(wrap(Mercator.lonToX(lon)), Mercator.latToY(lat).coerceIn(0.0, 1.0)), FOLLOW_ZOOM, 700L)
         container.navigation.startNavigation(lat, lon, title)
     }
 
     override fun flyTo(lat: Double, lon: Double) {
-        if (!lat.isFinite() || !lon.isFinite()) return
-        following.value = false
-        animateTo(Mercator.lonToX(lon), Mercator.latToY(lat), FOLLOW_ZOOM, 700L)
+        if (released || !lat.isFinite() || !lon.isFinite()) return
+        leaveFollow()
+        animateTo(PointD(wrap(Mercator.lonToX(lon)), Mercator.latToY(lat).coerceIn(0.0, 1.0)), FOLLOW_ZOOM, 700L)
         container.navigation.startNavigation(lat, lon, "Saved place")
     }
 
     // --- SurfaceCallback ---
 
     override fun onSurfaceAvailable(surfaceContainer: SurfaceContainer) {
+        if (released) return
         Log.d(TAG, "onSurfaceAvailable ${surfaceContainer.width}x${surfaceContainer.height} dpi=${surfaceContainer.dpi}")
         surface = surfaceContainer
         ensureRenderer()
@@ -392,15 +448,18 @@ class CarMapController(
     override fun onSurfaceDestroyed(surfaceContainer: SurfaceContainer) {
         Log.d(TAG, "onSurfaceDestroyed")
         surface = null
+        stopFrames()
     }
 
     override fun onVisibleAreaChanged(visibleArea: Rect) {
+        if (released) return
         Log.d(TAG, "visibleArea=$visibleArea surface=${surface?.width}x${surface?.height}")
         this.visibleArea = Rect(visibleArea)
         requestRender()
     }
 
     override fun onStableAreaChanged(stableArea: Rect) {
+        if (released) return
         Log.d(TAG, "stableArea=$stableArea surface=${surface?.width}x${surface?.height}")
         this.stableArea = Rect(stableArea)
         requestRender()
@@ -410,6 +469,13 @@ class CarMapController(
         anim = null
         flingVx = 0.0
         flingVy = 0.0
+    }
+
+    private fun leaveFollow() {
+        following.value = false
+        headingEntry = null
+        followZoom = null
+        stopMotion()
     }
 
     private fun panByScreenDelta(dxPx: Double, dyPx: Double) {
@@ -422,38 +488,41 @@ class CarMapController(
     }
 
     override fun onScroll(distanceX: Float, distanceY: Float) {
-        if (!distanceX.isFinite() || !distanceY.isFinite()) return
+        if (released || !distanceX.isFinite() || !distanceY.isFinite()) return
         cameraLoaded = true
-        following.value = false
-        stopMotion()
+        leaveFollow()
         panByScreenDelta(distanceX.toDouble(), distanceY.toDouble())
         requestRender()
     }
 
     override fun onFling(velocityX: Float, velocityY: Float) {
-        if (!velocityX.isFinite() || !velocityY.isFinite()) return
+        if (released || !velocityX.isFinite() || !velocityY.isFinite()) return
         cameraLoaded = true
-        following.value = false
-        anim = null
+        leaveFollow()
         flingVx = -velocityX.toDouble()
         flingVy = -velocityY.toDouble()
         requestRender()
     }
 
     override fun onScale(focusX: Float, focusY: Float, scaleFactor: Float) {
-        if (!scaleFactor.isFinite() || scaleFactor <= 0f || focusX.isNaN() || focusY.isNaN()) return
+        if (released || !scaleFactor.isFinite() || scaleFactor <= 0f || !focusX.isFinite() || !focusY.isFinite()) return
         cameraLoaded = true
-        anim = null
         val newZoom = (zoom + ln(scaleFactor.toDouble()) / ln(2.0)).coerceIn(MIN_ZOOM, MAX_ZOOM)
         if (focusX < 0f || focusY < 0f) {
+            stopMotion()
             zoom = newZoom
+            if (following.value) {
+                followZoom = newZoom
+                lastManualZoomMs = clockMs()
+            }
         } else {
-            following.value = false
+            leaveFollow()
             val vp = viewport() ?: return
-            val w = vp.screenToWorld(focusX.toDouble(), focusY.toDouble())
+            val focus = vp.inverseTilt(focusX.toDouble(), focusY.toDouble())
+            val w = vp.screenToWorld(focus.x, focus.y)
             zoom = newZoom
             val vp2 = viewport() ?: return
-            val w2 = vp2.screenToWorld(focusX.toDouble(), focusY.toDouble())
+            val w2 = vp2.screenToWorld(focus.x, focus.y)
             cx = wrap(cx + (w.x - w2.x))
             cy = (cy + (w.y - w2.y)).coerceIn(0.0, 1.0)
         }
@@ -468,7 +537,7 @@ class CarMapController(
 
     private fun activeArea(): Rect? = StableArea.activeArea(visibleArea, stableArea)
 
-    private fun viewport(): Viewport? {
+    private fun viewport(area: Rect? = activeArea()): Viewport? {
         val s = surface ?: return null
         val w = s.width
         val h = s.height
@@ -476,7 +545,6 @@ class CarMapController(
         val dpi = s.dpi.takeIf { it > 0 } ?: DEFAULT_DPI
         val density = dpi / 160f
         val pr = max(1f, density)
-        val area = activeArea()
         val fx = area?.exactCenterX()?.toDouble() ?: (w / 2.0)
         val fy = area?.exactCenterY()?.toDouble() ?: (h / 2.0)
         val vis = visibleArea?.takeIf { !it.isEmpty } ?: area
@@ -500,33 +568,83 @@ class CarMapController(
     }
 
     fun requestRender() {
-        if (released || !sessionActive) return
         if (Looper.myLooper() == Looper.getMainLooper()) postFrame() else main.post { postFrame() }
     }
 
-    private fun postFrame() {
-        if (frameQueued || released || !sessionActive) return
-        frameQueued = true
-        val elapsedMs = (System.nanoTime() - lastDrawNs) / 1_000_000L
-        val delayMs = (16L - elapsedMs).coerceIn(0L, 16L)
-        if (delayMs <= 0L) main.post(frameRunnable) else main.postDelayed(frameRunnable, delayMs)
+    private fun canDraw(): Boolean {
+        if (released || !sessionActive || renderer == null) return false
+        val s = surface ?: return false
+        return s.width > 0 && s.height > 0 && s.surface?.isValid == true
     }
 
-    private fun renderFrame(frameNs: Long) {
-        lastDrawNs = frameNs
-        val dt = if (lastFrameNs == 0L) 0.016 else ((frameNs - lastFrameNs) / 1e9).coerceIn(0.0, 0.1)
-        lastFrameNs = frameNs
-        var more = false
-        anim?.let { a ->
-            val t = ((frameNs - a.startNs).toDouble() / a.durNs).coerceIn(0.0, 1.0)
-            val e = 1.0 - (1.0 - t).pow(3)
-            cx = wrap(a.fromX + (a.toX - a.fromX) * e)
-            cy = a.fromY + (a.toY - a.fromY) * e
-            zoom = a.fromZ + (a.toZ - a.fromZ) * e
-            bearing = ((a.fromB + (a.toB - a.fromB) * e) % 360.0 + 360.0) % 360.0
-            pitch = (a.fromP + (a.toP - a.fromP) * e.toFloat()).coerceIn(0f, 50f)
+    private fun stopFrames() {
+        frameQueued = false
+        lastFrameMs = null
+        lastDrawMs = null
+        main.removeCallbacks(frameRunnable)
+    }
+
+    private fun postFrame() {
+        if (frameQueued || !canDraw()) return
+        frameQueued = true
+        val elapsed = lastDrawMs?.let { clockMs() - it } ?: 16L
+        val delayMs = (16L - elapsed).coerceIn(1L, 16L)
+        main.postDelayed(frameRunnable, delayMs)
+    }
+
+    private fun renderFrame(now: Long) {
+        lastDrawMs = now
+        val dt = lastFrameMs?.let { ((now - it) / 1000.0).coerceIn(0.0, 0.1) } ?: 0.016
+        val pose = smoother.sample(now)
+        var more = pose?.isAnimating == true
+        val move = anim
+        val t = move?.let { ((now - it.startMs).toDouble() / it.durationMs).coerceIn(0.0, 1.0) } ?: 1.0
+        val eased = 1.0 - (1.0 - t).pow(3)
+        if (move != null) {
+            zoom = move.fromZoom + (move.toZoom - move.fromZoom) * eased
             if (t >= 1.0) anim = null else more = true
         }
+
+        val area = activeArea()
+        val center = if (following.value && pose != null) {
+            val navMode = activeRoute != null || (lastFix?.speedMps ?: pose.speedMps) >= 2.0f
+            val targetZoom = followZoom ?: zoom
+            val targetPitch = if (navMode && targetZoom >= 15.2) DRIVING_PITCH else 0f
+            if (move == null) zoom = approach(zoom, targetZoom, dt, 0.12, 0.004)
+            if (navMode) {
+                val heading = pose.headingDeg.toDouble()
+                // Ease out the initial offset, so later turns use the pose's heading directly.
+                val entry = headingEntry ?: HeadingEntry(now, AngleMath.shortestDeltaDeg(heading, bearing))
+                    .also { headingEntry = it }
+                val remaining = (1.0 - (now - entry.startMs) / 300.0).coerceIn(0.0, 1.0).pow(3)
+                val offset = entry.offsetDeg * remaining
+                bearing = AngleMath.normalizeDeg(heading + offset)
+                more = more || offset != 0.0
+            } else {
+                headingEntry = null
+            }
+            pitch = approach(pitch.toDouble(), targetPitch.toDouble(), dt, 0.075, 0.15).toFloat()
+            more = more || zoom != targetZoom || pitch != targetPitch
+            followCenter(pose, area)
+        } else {
+            if (pitch != 0f) {
+                pitch = approach(pitch.toDouble(), 0.0, dt, 0.075, 0.15).toFloat()
+                if (pitch != 0f) more = true
+            }
+            move?.fixedCenter
+        }
+        if (center != null) {
+            val from = move?.fromCenter
+            if (from != null && t < 1.0) {
+                val dx = wrap(center.x - from.x + 0.5) - 0.5
+                cx = wrap(from.x + dx * eased)
+                cy = from.y + (center.y - from.y) * eased
+            } else {
+                cx = center.x
+                cy = center.y
+            }
+        }
+
         if (flingVx * flingVx + flingVy * flingVy > 400.0) {
             panByScreenDelta(flingVx * dt, flingVy * dt)
             val decay = exp(-dt * 3.5)
@@ -537,27 +655,30 @@ class CarMapController(
             flingVx = 0.0
             flingVy = 0.0
         }
-        draw()
+        draw(pose, area)
         if (more) {
-            lastFrameNs = frameNs
+            lastFrameMs = now
             postFrame()
         } else {
-            lastFrameNs = 0L
+            lastFrameMs = null
             scheduleSave()
         }
     }
 
-    private fun overlays(): MapOverlays {
-        val l = location.location
-        val player = l?.let {
-            val heading = when {
-                it.hasSpeed() && it.speed > 2.5f && it.hasBearing() -> it.bearing
-                deviceHeading != null -> deviceHeading!!
-                it.hasBearing() -> it.bearing
-                else -> 0f
-            }
-            PlayerMarker(it.latitude, it.longitude, if (it.hasAccuracy()) it.accuracy else 0f, heading, if (it.hasSpeed()) it.speed else 0f)
-        }
+    private fun approach(current: Double, target: Double, dt: Double, tau: Double, epsilon: Double): Double =
+        if (abs(target - current) <= epsilon) target else current + (target - current) * (1.0 - exp(-dt / tau))
+
+    private fun followCenter(pose: SmoothedPose, area: Rect?): PointD {
+        val wx = Mercator.lonToX(pose.lon)
+        val wy = Mercator.latToY(pose.lat)
+        val height = area?.height() ?: surface?.height ?: 0
+        val pixelRatio = max(1f, (surface?.dpi ?: DEFAULT_DPI) / 160f)
+        return Viewport.forwardLookCenter(wx, wy, zoom, height, pixelRatio, bearing, 0.16 * pitch / DRIVING_PITCH)
+    }
+
+    private fun overlays(pose: SmoothedPose?): MapOverlays {
+        val player = pose?.let { PlayerMarker(it.lat, it.lon, it.accuracyM, it.headingDeg, it.speedMps) }
+        lastRenderedPlayer = player
         return MapOverlays(
             player = player,
             bookmarks = savedPlaces.map { Bookmark(it.lat, it.lon, it.icon, it.name) },
@@ -568,12 +689,12 @@ class CarMapController(
         )
     }
 
-    private fun draw() {
+    private fun draw(pose: SmoothedPose?, area: Rect?) {
         val r = renderer ?: return
         val container = surface ?: return
         val s = container.surface ?: return
         if (!s.isValid) return
-        val vp = viewport() ?: return
+        val vp = viewport(area) ?: return
         val canvas = try {
             s.lockCanvas(null)
         } catch (e: IllegalStateException) {
@@ -584,7 +705,7 @@ class CarMapController(
             return
         }
         try {
-            r.draw(canvas, vp, overlays(), night)
+            r.draw(canvas, vp, overlays(pose), night)
         } finally {
             try {
                 s.unlockCanvasAndPost(canvas)
@@ -594,12 +715,12 @@ class CarMapController(
         }
     }
 
-    private var lastFailureLogNs = 0L
+    private var lastFailureLogMs: Long? = null
 
     private fun logDrawFailure(e: Exception) {
-        val now = System.nanoTime()
-        if (now - lastFailureLogNs > 5_000_000_000L) {
-            lastFailureLogNs = now
+        val now = clockMs()
+        if (lastFailureLogMs?.let { now - it <= 5_000L } != true) {
+            lastFailureLogMs = now
             Log.w(TAG, "lockCanvas failed: ${e.javaClass.simpleName}")
         }
     }
@@ -619,6 +740,7 @@ class CarMapController(
         const val MIN_ZOOM = 10.0
         const val MAX_ZOOM = 19.0
         const val FOLLOW_ZOOM = 17.0
+        private const val DRIVING_PITCH = 38f
         private const val DEFAULT_DPI = 160
         private const val TAG = "MineMapsCar"
     }
