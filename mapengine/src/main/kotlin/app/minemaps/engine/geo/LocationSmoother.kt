@@ -108,7 +108,7 @@ class LocationSmoother(private val config: Config = Config()) {
         val stationaryCreepSpeedMps: Float = 0.7f,
         val stationaryCreepExitMinDistM: Double = 1.5,
         val stationaryNullCreepDistM: Double = 2.4,
-        val stationaryNullCreepTwoStepDistM: Double = 3.2,
+        val stationaryNullCreepTwoStepDistM: Double = 2.75,
         val stationaryNullDwellMs: Long = 1500L,
         val stationaryHeadingDeadbandDeg: Double = 2.5,
 
@@ -272,6 +272,9 @@ class LocationSmoother(private val config: Config = Config()) {
         val routeTargetS: Double = 0.0,
         val routeReverse: Boolean = false,
         val localPath: LocalPolyline? = null,
+        val wDriveStartMs: Long = startMs,
+        val wDriveDurMs: Long = 0L,
+        val wDriveStartT: Double = 0.0,
     )
 
     private val lock = Any()
@@ -283,7 +286,6 @@ class LocationSmoother(private val config: Config = Config()) {
     private var prevFixWx = 0.0
     private var prevFixWy = 0.0
     private var emaIntervalMs = config.defaultGlideMs.toDouble()
-    private var hasEma = false
 
     private var anchorWx = 0.0
     private var anchorWy = 0.0
@@ -471,10 +473,10 @@ class LocationSmoother(private val config: Config = Config()) {
                     config.stationaryExitMinDistM,
                     min(cleanAccM.toDouble() * 0.45, 7.5),
                 )
-                // With no speed reading, only unambiguous outward steps qualify for the shorter exit distance.
-                val confirmedNullCreep = creep.count >= 3 && !creep.usedJitterTolerance &&
+                // Require either 3 outward steps (2.4 m) or 2 outward steps over a wider net displacement (2.75 m).
+                val confirmedNullCreep = creep.count >= 3 &&
                     distFromAnchorM >= config.stationaryNullCreepDistM
-                val nullExitStreak = if (creep.usedJitterTolerance) 3 else 2
+                val nullExitStreak = 2
                 val shouldExit =
                     (cleanSpeed != null && cleanSpeed >= config.stationaryExitSpeedMps &&
                         distFromAnchorM >= config.stationaryExitMovingDistM) ||
@@ -726,12 +728,22 @@ class LocationSmoother(private val config: Config = Config()) {
                         motionBearing != null -> motionBearing
                         else -> alignedEndSegHeading
                     }
+                    val roadEndTargetHeading = if (path.totalLengthM > 0.5) path.tangentAt(path.totalLengthM) else roadStaticHeading
+                    val roadHeadingTiming = computeHeadingTiming(
+                        effNowMs = effNowMs,
+                        glideDurMs = glideDurMs,
+                        startSpeedMps = cur.speedMps,
+                        targetSpeedMps = effectiveSpeedMps,
+                        startHeadingDeg = cur.headingDeg,
+                        driveHeadingTargetDeg = roadEndTargetHeading,
+                        deviceHeadingDeg = latestDeviceHeadingDeg,
+                    )
                     trajectory = Trajectory(
                         mode = GlideMode.ROAD,
                         startMs = effNowMs,
                         posEndMs = effNowMs + glideDurMs,
                         headingStartMs = effNowMs,
-                        headingEndMs = effNowMs + config.headingSettleMs,
+                        headingEndMs = roadHeadingTiming.headingEndMs,
                         startAccuracyM = cur.accuracyM,
                         targetAccuracyM = cleanAccM,
                         startSpeedMps = cur.speedMps,
@@ -745,6 +757,9 @@ class LocationSmoother(private val config: Config = Config()) {
                         latDxWorld = latDx,
                         latDyWorld = latDy,
                         localPath = path,
+                        wDriveStartMs = roadHeadingTiming.wDriveStartMs,
+                        wDriveDurMs = roadHeadingTiming.wDriveDurMs,
+                        wDriveStartT = roadHeadingTiming.wDriveStartT,
                     )
                     return
                 }
@@ -762,12 +777,21 @@ class LocationSmoother(private val config: Config = Config()) {
                 motionBearing != null -> motionBearing
                 else -> cur.headingDeg
             }
+            val directHeadingTiming = computeHeadingTiming(
+                effNowMs = effNowMs,
+                glideDurMs = glideDurMs,
+                startSpeedMps = cur.speedMps,
+                targetSpeedMps = effectiveSpeedMps,
+                startHeadingDeg = cur.headingDeg,
+                driveHeadingTargetDeg = driveH,
+                deviceHeadingDeg = latestDeviceHeadingDeg,
+            )
             trajectory = Trajectory(
                 mode = GlideMode.DIRECT,
                 startMs = effNowMs,
                 posEndMs = effNowMs + glideDurMs,
                 headingStartMs = effNowMs,
-                headingEndMs = effNowMs + config.headingSettleMs,
+                headingEndMs = directHeadingTiming.headingEndMs,
                 startAccuracyM = cur.accuracyM,
                 targetAccuracyM = cleanAccM,
                 startSpeedMps = cur.speedMps,
@@ -781,6 +805,9 @@ class LocationSmoother(private val config: Config = Config()) {
                 latDxWorld = 0.0,
                 latDyWorld = 0.0,
                 localPath = directPath,
+                wDriveStartMs = directHeadingTiming.wDriveStartMs,
+                wDriveDurMs = directHeadingTiming.wDriveDurMs,
+                wDriveStartT = directHeadingTiming.wDriveStartT,
             )
         }
     }
@@ -831,12 +858,13 @@ class LocationSmoother(private val config: Config = Config()) {
                 if (abs(AngleMath.shortestDeltaDeg(refDevH, normalized)) < config.stationaryHeadingDeadbandDeg) {
                     return
                 }
+                val nextHeadingEndMs = maxOf(effNowMs + config.deviceHeadingGlideMs, traj.headingEndMs)
                 trajectory = Trajectory(
                     mode = traj.mode,
                     startMs = traj.startMs,
                     posEndMs = traj.posEndMs,
                     headingStartMs = effNowMs,
-                    headingEndMs = effNowMs + config.deviceHeadingGlideMs,
+                    headingEndMs = nextHeadingEndMs,
                     startAccuracyM = traj.startAccuracyM,
                     targetAccuracyM = traj.targetAccuracyM,
                     startSpeedMps = traj.startSpeedMps,
@@ -854,6 +882,9 @@ class LocationSmoother(private val config: Config = Config()) {
                     routeTargetS = traj.routeTargetS,
                     routeReverse = traj.routeReverse,
                     localPath = traj.localPath,
+                    wDriveStartMs = traj.wDriveStartMs,
+                    wDriveDurMs = traj.wDriveDurMs,
+                    wDriveStartT = traj.wDriveStartT,
                 )
             }
         }
@@ -874,7 +905,6 @@ class LocationSmoother(private val config: Config = Config()) {
         prevFixWx = 0.0
         prevFixWy = 0.0
         emaIntervalMs = config.defaultGlideMs.toDouble()
-        hasEma = false
         anchorWx = 0.0
         anchorWy = 0.0
         stationaryCreep = null
@@ -949,16 +979,26 @@ class LocationSmoother(private val config: Config = Config()) {
         } else {
             val devH = traj.deviceHeadingDeg
             val drvH = driveHeading
+            val speedSpan = config.compassToDriveHighSpeedMps - config.compassToDriveLowSpeedMps
             when {
                 devH == null -> drvH ?: traj.startHeadingDeg
                 drvH == null -> devH
                 speedNow < config.compassToDriveLowSpeedMps -> devH
-                speedNow >= config.compassToDriveHighSpeedMps -> drvH
+                speedSpan <= 1e-6 -> drvH
                 else -> {
-                    val t = ((speedNow - config.compassToDriveLowSpeedMps) /
-                        (config.compassToDriveHighSpeedMps - config.compassToDriveLowSpeedMps)).coerceIn(0.0, 1.0)
-                    val wDrive = smoothstep(t).toFloat()
-                    AngleMath.lerpAngleDeg(devH, drvH, wDrive)
+                    val tSpeed = ((speedNow - config.compassToDriveLowSpeedMps) / speedSpan).coerceIn(0.0, 1.0)
+                    val tBlend = if (traj.wDriveDurMs > 0L) {
+                        val tTime = (traj.wDriveStartT + (effNowMs - traj.wDriveStartMs).toDouble() / traj.wDriveDurMs)
+                            .coerceIn(0.0, 1.0)
+                        min(tSpeed, tTime)
+                    } else {
+                        tSpeed
+                    }
+                    when {
+                        tBlend <= 0.0 -> devH
+                        tBlend >= 1.0 -> drvH
+                        else -> AngleMath.lerpAngleDeg(devH, drvH, smoothstep(tBlend).toFloat())
+                    }
                 }
             }
         }
@@ -1071,6 +1111,13 @@ class LocationSmoother(private val config: Config = Config()) {
             lastRouteS = null
             return null
         }
+        if (prevS != null && effectiveSpeedMps >= 2.0f && refH != null && snap.distanceM > 12.0) {
+            val hDiff = abs(AngleMath.shortestDeltaDeg(refH, snap.tangentHeadingDeg)).toDouble()
+            if (snap.distanceM + RouteGeometryIndex.headingPenaltyM(hDiff) > snapMax) {
+                lastRouteS = null
+                return null
+            }
+        }
 
         // Project curPose onto local route window around snap.arcLengthM for C0 continuity
         val prevMode = trajectory?.mode
@@ -1118,13 +1165,23 @@ class LocationSmoother(private val config: Config = Config()) {
         val latDx = curWxNearRoute - startRouteWx
         val latDy = curWy - startRouteWy
         val reverse = targetS < startS - config.routeBackwardSlopM
+        val routeEndHeading = if (reverse) AngleMath.normalizeDeg(snap.tangentHeadingDeg + 180f) else snap.tangentHeadingDeg
+        val routeHeadingTiming = computeHeadingTiming(
+            effNowMs = effNowMs,
+            glideDurMs = glideDurMs,
+            startSpeedMps = cur.speedMps,
+            targetSpeedMps = effectiveSpeedMps,
+            startHeadingDeg = cur.headingDeg,
+            driveHeadingTargetDeg = routeEndHeading,
+            deviceHeadingDeg = latestDeviceHeadingDeg,
+        )
 
         return Trajectory(
             mode = GlideMode.ROUTE,
             startMs = effNowMs,
             posEndMs = effNowMs + glideDurMs,
             headingStartMs = effNowMs,
-            headingEndMs = effNowMs + config.headingSettleMs,
+            headingEndMs = routeHeadingTiming.headingEndMs,
             startAccuracyM = cur.accuracyM,
             targetAccuracyM = cleanAccM,
             startSpeedMps = cur.speedMps,
@@ -1141,6 +1198,9 @@ class LocationSmoother(private val config: Config = Config()) {
             routeStartS = startS,
             routeTargetS = targetS,
             routeReverse = reverse,
+            wDriveStartMs = routeHeadingTiming.wDriveStartMs,
+            wDriveDurMs = routeHeadingTiming.wDriveDurMs,
+            wDriveStartT = routeHeadingTiming.wDriveStartT,
         )
     }
 
@@ -1220,14 +1280,18 @@ class LocationSmoother(private val config: Config = Config()) {
         // A sideways wobble can make a forward step look off-course; compare the fixes to the anchor ray.
         val prevAlongRayM = (aToPrevX * aToFixX + aToPrevY * aToFixY) / distFromAnchorM
         val prevAcrossRayM = abs(aToPrevX * aToFixY - aToPrevY * aToFixX) / distFromAnchorM
-        if (radialGainM > 0.15 && prevAlongRayM >= 0.0 && prevAcrossRayM <= 0.75) {
+        if (radialGainM > 0.15 && prevAlongRayM >= 0.0 && prevAcrossRayM <= 0.85) {
             return CreepStreak(fixWx, fixWy, previous.count + 1, usedJitterTolerance = true)
         }
         // Keep the last outward fix for one ambiguous step, so repeated reversals still break the streak.
-        if (previous.count > 0 && !previous.heldStep && stepDistM <= 0.9 &&
-            prevAlongRayM >= prevDistFromAnchorM * 0.5 && radialGainM >= -0.35
+        if (previous.count > 0 && !previous.heldStep && stepDistM <= 1.15 &&
+            prevAlongRayM >= prevDistFromAnchorM * 0.45 && radialGainM >= -0.45
         ) {
             return previous.copy(heldStep = true, usedJitterTolerance = true)
+        }
+        // If prev was behind anchor relative to fix (jitter crossed anchor), fix is step 1 outward on the new ray.
+        if (prevAlongRayM < 0.0 && distFromAnchorM >= 0.5) {
+            return CreepStreak(fixWx, fixWy, count = 1, usedJitterTolerance = true)
         }
         return CreepStreak(fixWx, fixWy)
     }
@@ -1683,17 +1747,84 @@ class LocationSmoother(private val config: Config = Config()) {
         }
     }
 
+    private data class HeadingTiming(
+        val headingEndMs: Long,
+        val wDriveStartMs: Long,
+        val wDriveDurMs: Long,
+        val wDriveStartT: Double,
+    )
+
+    private fun computeHeadingTiming(
+        effNowMs: Long,
+        glideDurMs: Long,
+        startSpeedMps: Float,
+        targetSpeedMps: Float,
+        startHeadingDeg: Float,
+        driveHeadingTargetDeg: Float?,
+        deviceHeadingDeg: Float?,
+    ): HeadingTiming {
+        val low = config.compassToDriveLowSpeedMps
+        val high = config.compassToDriveHighSpeedMps
+        val speedSpan = high - low
+
+        val endTargetHeading = when {
+            deviceHeadingDeg == null -> driveHeadingTargetDeg ?: startHeadingDeg
+            driveHeadingTargetDeg == null -> deviceHeadingDeg
+            targetSpeedMps < low -> deviceHeadingDeg
+            targetSpeedMps >= high || speedSpan <= 1e-6 -> driveHeadingTargetDeg
+            else -> {
+                val tEnd = ((targetSpeedMps - low) / speedSpan).coerceIn(0.0, 1.0)
+                AngleMath.lerpAngleDeg(deviceHeadingDeg, driveHeadingTargetDeg, smoothstep(tEnd).toFloat())
+            }
+        }
+        val settleDeltaDeg = abs(AngleMath.shortestDeltaDeg(startHeadingDeg, endTargetHeading)).toDouble()
+        val headingDurMs = maxOf(config.headingSettleMs, (settleDeltaDeg / 220.0 * 1000.0).roundToLong())
+
+        if (deviceHeadingDeg != null &&
+            driveHeadingTargetDeg != null &&
+            speedSpan > 1e-6 &&
+            targetSpeedMps > startSpeedMps + 1e-4f &&
+            startSpeedMps < high &&
+            targetSpeedMps > low
+        ) {
+            val wDriveDeltaDeg = abs(AngleMath.shortestDeltaDeg(deviceHeadingDeg, driveHeadingTargetDeg)).toDouble()
+            val wDriveFullDurMs = maxOf(config.headingSettleMs, (wDriveDeltaDeg / 220.0 * 1000.0).roundToLong())
+            val wStartT: Double
+            val tLowMs: Long
+            if (startSpeedMps >= low) {
+                wStartT = ((startSpeedMps - low) / speedSpan).coerceIn(0.0, 1.0)
+                tLowMs = 0L
+            } else {
+                wStartT = 0.0
+                val eLow = ((low - startSpeedMps) / (targetSpeedMps - startSpeedMps)).coerceIn(0.0, 1.0)
+                val uLow = invertEaseLinearTail(eLow)
+                tLowMs = (uLow * glideDurMs).roundToLong().coerceAtLeast(0L)
+            }
+            val wTargetT = ((min(targetSpeedMps.toDouble(), high) - low) / speedSpan).coerceIn(0.0, 1.0)
+            val wDriveActiveDurMs = ((wTargetT - wStartT) * wDriveFullDurMs).roundToLong().coerceAtLeast(0L)
+            val headingEndMs = effNowMs + maxOf(headingDurMs, tLowMs + wDriveActiveDurMs)
+            return HeadingTiming(
+                headingEndMs = headingEndMs,
+                wDriveStartMs = effNowMs + tLowMs,
+                wDriveDurMs = wDriveFullDurMs,
+                wDriveStartT = wStartT,
+            )
+        }
+
+        return HeadingTiming(
+            headingEndMs = effNowMs + headingDurMs,
+            wDriveStartMs = effNowMs,
+            wDriveDurMs = 0L,
+            wDriveStartT = 0.0,
+        )
+    }
+
     private fun computeGlideDurationMs(rawDtMs: Long): Long {
         if (rawDtMs > config.gapThresholdMs) {
             return (emaIntervalMs * 1.5).roundToLong().coerceIn(config.gapCatchUpMinMs, config.gapCatchUpMaxMs)
         }
         if (rawDtMs in 200L..config.gapThresholdMs) {
-            emaIntervalMs = if (!hasEma) {
-                hasEma = true
-                rawDtMs.toDouble()
-            } else {
-                emaIntervalMs * 0.7 + rawDtMs * 0.3
-            }
+            emaIntervalMs = emaIntervalMs * 0.7 + rawDtMs * 0.3
         }
         return (emaIntervalMs * config.cadenceMultiplier).roundToLong().coerceIn(config.minGlideMs, config.maxGlideMs)
     }
@@ -1708,6 +1839,16 @@ class LocationSmoother(private val config: Config = Config()) {
         } else {
             val r = 1.0 - c
             1.0 - (r * r) / (1.0 - 0.85 * 0.85)
+        }
+    }
+
+    private fun invertEaseLinearTail(e: Double): Double {
+        val c = e.coerceIn(0.0, 1.0)
+        val linearEnd = 0.85 * (2.0 / 1.85)
+        return if (c <= linearEnd) {
+            c * (1.85 / 2.0)
+        } else {
+            1.0 - kotlin.math.sqrt(((1.0 - c) * (1.0 - 0.85 * 0.85)).coerceAtLeast(0.0))
         }
     }
 
