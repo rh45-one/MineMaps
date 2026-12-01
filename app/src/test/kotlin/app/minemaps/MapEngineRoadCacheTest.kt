@@ -372,7 +372,7 @@ class MapEngineRoadCacheTest {
     }
 
     @Test
-    fun ensureRoadTileAndWarmRoadsAtUseRepositoryPeekWithoutNetworkWhenRoadCacheCleared() {
+    fun warmsFromDecodedTilesWithoutNetworkWhenRoadCacheCleared() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         Shadows.shadowOf(context.getSystemService(ActivityManager::class.java)).setMemoryClass(256)
 
@@ -394,8 +394,7 @@ class MapEngineRoadCacheTest {
             engine.roadCache.clear()
             assertFalse(engine.roadCache.hasTile(key))
             engine.ensureRoadTile(midWx, midWy)
-            // Synchronous repository.peek fast path populates roadCache immediately with zero network IO
-            assertTrue(engine.roadCache.hasTile(key))
+            awaitCondition { engine.roadCache.hasTile(key) }
             assertEquals(requestsBefore, net.countFor(key))
 
             engine.roadCache.clear()
@@ -471,15 +470,17 @@ class MapEngineRoadCacheTest {
         val engine12 = MapEngine(context, net12.client, placeIndex = null)
         engine12.clearCache()
         try {
-            // Resolve TileJSON (source.maxZoom = 12)
-            runBlocking { engine12.repository.get(TileKey(12, 2047, 2047)) }
-            assertEquals(12, engine12.source.maxZoom)
-
             val wx = (2048 + 0.5) / (1 shl 12).toDouble()
             val wy = (2048 + 0.5) / (1 shl 12).toDouble()
+            val unsupported = TileKey(14, (wx * (1 shl 14)).toInt(), (wy * (1 shl 14)).toInt())
+            // The source reports z14 until the first request resolves TileJSON.
+            runBlocking { engine12.warmRoadsAt(wx, wy) }
+            assertEquals(12, engine12.source.maxZoom)
+            assertFalse(engine12.roadCache.hasTile(unsupported), "an unsupported empty tile would hide lower-zoom roads")
+
             runBlocking { engine12.warmRoadsAt(wx, wy) }
             assertTrue(engine12.roadCache.hasTile(z12Key))
-            assertEquals(0, net12.countFor(z14Key), "must clamp to source.maxZoom=12 and never request z14")
+            assertEquals(0, net12.countFor(unsupported), "must not fetch beyond the source's max zoom")
             assertEquals(listOf("trunk"), engine12.roadCache.queryNear(wx, wy, 50.0).map { it.roadClass })
         } finally {
             engine12.clearCache()

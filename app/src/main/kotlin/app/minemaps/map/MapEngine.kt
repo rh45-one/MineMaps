@@ -38,7 +38,8 @@ class MapEngine(context: Context, val client: OkHttpClient, placeIndex: PlaceInd
     val repository = TileRepository(source).also { repo ->
         val resolver = NameResolver(NameResolver.Mode.ENGLISH, transliterator)
         repo.onDecoded = { key, tile ->
-            runCatching { roadCache.onTileDecoded(key, tile) }
+            // The first request can use the default zoom before TileJSON reports a lower maximum.
+            if (key.z <= repo.maxZoom) runCatching { roadCache.onTileDecoded(key, tile) }
             placeIndex?.add(key, tile, resolver)
         }
     }
@@ -62,11 +63,6 @@ class MapEngine(context: Context, val client: OkHttpClient, placeIndex: PlaceInd
     /** Reuse the normal tile pipeline even when the viewport isn't over the player. */
     internal fun ensureRoadTile(wx: Double, wy: Double) {
         val key = roadTileKey(wx, wy) ?: return
-        if (roadCache.hasTile(key)) return
-        repository.peek(key)?.let {
-            roadCache.onTileDecoded(key, it)
-            return
-        }
         synchronized(warmingRoadTiles) {
             if (roadCache.hasTile(key) || warmingRoadTiles.size >= MAX_ROAD_REQUESTS ||
                 roadWarmClockMs() < (roadRetryAt[key] ?: 0L) || !warmingRoadTiles.add(key)
@@ -74,9 +70,7 @@ class MapEngine(context: Context, val client: OkHttpClient, placeIndex: PlaceInd
         }
         roadScope.launch {
             try {
-                val tile = repository.get(key)
-                // A decoded tile can outlive its road-cache entry.
-                if (!roadCache.hasTile(key)) roadCache.onTileDecoded(key, tile)
+                loadRoadTile(key)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -95,19 +89,20 @@ class MapEngine(context: Context, val client: OkHttpClient, placeIndex: PlaceInd
     internal suspend fun warmRoadsAt(wx: Double, wy: Double) {
         val key = roadTileKey(wx, wy) ?: return
         if (roadCache.hasTile(key)) return
-        repository.peek(key)?.let {
-            roadCache.onTileDecoded(key, it)
-            return
-        }
         try {
-            val tile = repository.get(key)
-            if (!roadCache.hasTile(key)) roadCache.onTileDecoded(key, tile)
+            loadRoadTile(key)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             if (e !is Exception && e !is OutOfMemoryError) throw e
             if (e !is IOException) Log.w("MineMaps", "Road tile could not be indexed", e)
         }
+    }
+
+    private suspend fun loadRoadTile(key: TileKey) {
+        val tile = repository.get(key)
+        // A decoded tile can outlive its road-cache entry.
+        if (key.z <= repository.maxZoom && !roadCache.hasTile(key)) roadCache.onTileDecoded(key, tile)
     }
 
     private val atlases = HashMap<TexturePack, TextureAtlas>()
