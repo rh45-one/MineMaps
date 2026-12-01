@@ -268,18 +268,23 @@ class RoadNetworkCache(
                 } else {
                     for ((k, entry) in tiles) {
                         if (k.z != z) continue
-                        foundAtZoom = true
-                        if (entry.polylines.isEmpty()) continue
                         val tileMinY = (k.y - TILE_BUFFER_PAD) / n
                         val tileMaxY = (k.y + 1 + TILE_BUFFER_PAD) / n
                         if (tileMaxY < qMinWy || tileMinY > qMaxWy) continue
+                        var overlapsX = false
                         for (shift in -1..1) {
                             val tileMinX = (k.x + shift * n - TILE_BUFFER_PAD) / n
                             val tileMaxX = (k.x + 1 + shift * n + TILE_BUFFER_PAD) / n
                             if (tileMaxX >= qMinWx && tileMinX <= qMaxWx) {
-                                matchedEntries.add(entry)
-                                matchedShifts.add(shift)
+                                overlapsX = true
+                                if (entry.polylines.isNotEmpty()) {
+                                    matchedEntries.add(entry)
+                                    matchedShifts.add(shift)
+                                }
                             }
+                        }
+                        if (overlapsX) {
+                            foundAtZoom = true
                         }
                     }
                 }

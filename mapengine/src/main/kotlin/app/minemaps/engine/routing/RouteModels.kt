@@ -325,19 +325,50 @@ class RouteGeometryIndex private constructor(
         maxForwardM: Double = 300.0,
         refHeadingDeg: Float? = null,
         maxSnapDistM: Double = 45.0,
+    ): RouteProjection? = snapLocal(
+        lat = lat,
+        lon = lon,
+        prevArcLengthM = prevArcLengthM,
+        maxBackM = maxBackM,
+        maxForwardM = maxForwardM,
+        refHeadingDeg = refHeadingDeg,
+        maxSnapDistM = maxSnapDistM,
+        penalizeBackward = true,
+    )
+
+    internal fun snapLocal(
+        lat: Double,
+        lon: Double,
+        prevArcLengthM: Double?,
+        maxBackM: Double = 35.0,
+        maxForwardM: Double = 300.0,
+        refHeadingDeg: Float? = null,
+        maxSnapDistM: Double = 45.0,
+        penalizeBackward: Boolean = true,
     ): RouteProjection? {
-        if (!lat.isFinite() || !lon.isFinite()) return null
-        if (prevArcLengthM == null || !prevArcLengthM.isFinite()) {
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+        if (!maxSnapDistM.isFinite() || maxSnapDistM < 0.0) return null
+        if (!maxBackM.isFinite() || maxBackM < 0.0 || !maxForwardM.isFinite() || maxForwardM < 0.0) return null
+        if (prevArcLengthM == null) {
             return snapGlobal(lat, lon, refHeadingDeg, maxSnapDistM)
         }
-        val minS = max(0.0, prevArcLengthM - maxBackM.coerceAtLeast(0.0))
-        val maxS = min(totalLengthM, prevArcLengthM + maxForwardM.coerceAtLeast(0.0))
+        if (!prevArcLengthM.isFinite()) return null
+        val minS = max(0.0, prevArcLengthM - maxBackM)
+        val maxS = min(totalLengthM, prevArcLengthM + maxForwardM)
         val startSeg = findSegIndex(minS)
         var endSeg = findSegIndex(maxS)
         while (endSeg < pointCount - 2 && cumDistM[endSeg + 1] <= maxS) {
             endSeg++
         }
-        return snapInRange(lat, lon, startSeg, endSeg, prevArcLengthM, refHeadingDeg, maxSnapDistM)
+        return snapInRange(
+            lat = lat,
+            lon = lon,
+            startSeg = startSeg,
+            endSeg = endSeg,
+            prevArcLengthM = if (penalizeBackward) prevArcLengthM else null,
+            refHeadingDeg = refHeadingDeg,
+            maxSnapDistM = maxSnapDistM,
+        )
     }
 
     fun snapGlobal(
@@ -346,7 +377,8 @@ class RouteGeometryIndex private constructor(
         refHeadingDeg: Float? = null,
         maxSnapDistM: Double = 45.0,
     ): RouteProjection? {
-        if (!lat.isFinite() || !lon.isFinite()) return null
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+        if (!maxSnapDistM.isFinite() || maxSnapDistM < 0.0) return null
         return snapInRange(lat, lon, 0, pointCount - 2, null, refHeadingDeg, maxSnapDistM)
     }
 
@@ -359,6 +391,10 @@ class RouteGeometryIndex private constructor(
         refHeadingDeg: Float?,
         maxSnapDistM: Double,
     ): RouteProjection? {
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+        if (!maxSnapDistM.isFinite() || maxSnapDistM < 0.0) return null
+        if (startSeg < 0 || endSeg >= pointCount - 1 || startSeg > endSeg) return null
+
         val rawFixWx = wrapWx(Mercator.lonToX(lon))
         val fixWy = Mercator.latToY(lat)
         val cosLat = cos(Math.toRadians(Mercator.clampLat(lat))).coerceAtLeast(1e-6)
@@ -390,7 +426,7 @@ class RouteGeometryIndex private constructor(
             var score = distM
             if (validRefH != null) {
                 val hDiff = abs(AngleMath.shortestDeltaDeg(validRefH.toDouble(), segHeadingDeg[i].toDouble()))
-                score += if (hDiff > 110.0) 30.0 else (hDiff / 90.0) * 6.0
+                score += headingPenaltyM(hDiff)
             }
             if (prevArcLengthM != null && sCand < prevArcLengthM - 3.0) {
                 score += min(15.0, (prevArcLengthM - sCand) * 0.25)
@@ -455,7 +491,7 @@ class RouteGeometryIndex private constructor(
         val dxM = (fx - bx) * metersPerWorld
         val dyM = (fy - by) * metersPerWorld
         return if (hypot(dxM, dyM) >= 1.5) {
-            AngleMath.normalizeDeg(Math.toDegrees(atan2(dxM, -dyM))).toFloat()
+            AngleMath.normalizeDeg(Math.toDegrees(atan2(dxM, -dyM)).toFloat())
         } else {
             segHeadingDeg[segIdx]
         }
@@ -465,6 +501,13 @@ class RouteGeometryIndex private constructor(
         private val cacheLock = Any()
         private val cache = arrayOfNulls<Pair<WeakReference<RoutePlan>, RouteGeometryIndex>>(2)
         private var nextSlot = 0
+
+        internal fun headingPenaltyM(hDiffDeg: Double): Double = if (hDiffDeg <= 45.0) {
+            (hDiffDeg / 45.0) * 4.0
+        } else {
+            val excess = (hDiffDeg - 45.0) / 45.0
+            4.0 + excess * excess * 22.0
+        }
 
         fun forPlan(plan: RoutePlan): RouteGeometryIndex? {
             val sourceCount = plan.points.size
@@ -526,7 +569,7 @@ class RouteGeometryIndex private constructor(
                 val segLen = hypot(dxM, dyM)
                 cumDistM[i] = cumDistM[i - 1] + segLen
                 segHeadingDeg[i - 1] = if (segLen > 1e-3) {
-                    AngleMath.normalizeDeg(Math.toDegrees(atan2(dxM, -dyM))).toFloat()
+                    AngleMath.normalizeDeg(Math.toDegrees(atan2(dxM, -dyM)).toFloat())
                 } else {
                     Float.NaN
                 }

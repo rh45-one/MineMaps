@@ -52,7 +52,7 @@ object AngleMath {
     /** Circular linear interpolation in Float, returning [0f, 360f). */
     fun lerpAngleDeg(from: Float, to: Float, t: Float): Float {
         val clamped = if (t.isFinite()) t.coerceIn(0f, 1f) else 0f
-        return normalizeDeg(from.toDouble() + shortestDeltaDeg(from.toDouble(), to.toDouble()) * clamped).toFloat()
+        return normalizeDeg(lerpAngleDeg(from.toDouble(), to.toDouble(), clamped.toDouble()).toFloat())
     }
 }
 
@@ -100,9 +100,16 @@ class LocationSmoother(private val config: Config = Config()) {
         val teleportSpeedMinDistM: Double = 50.0,
         val stationaryEnterDistM: Double = 2.5,
         val stationaryEnterSpeedMps: Float = 0.6f,
+        val stationarySettleMinMs: Long = 350L,
+        val stationarySettleMaxMs: Long = 1000L,
         val stationaryExitMinDistM: Double = 4.5,
         val stationaryExitSpeedMps: Float = 1.2f,
         val stationaryExitMovingDistM: Double = 2.0,
+        val stationaryCreepSpeedMps: Float = 0.7f,
+        val stationaryCreepExitMinDistM: Double = 1.5,
+        val stationaryNullCreepDistM: Double = 2.4,
+        val stationaryNullCreepTwoStepDistM: Double = 3.2,
+        val stationaryNullDwellMs: Long = 1500L,
         val stationaryHeadingDeadbandDeg: Double = 2.5,
 
         // Route snapping (F1)
@@ -165,7 +172,7 @@ class LocationSmoother(private val config: Config = Config()) {
             val dxM = (fx - bx) * mPerWorld
             val dyM = (fy - by) * mPerWorld
             if (hypot(dxM, dyM) >= 1.5) {
-                return AngleMath.normalizeDeg(Math.toDegrees(atan2(dxM, -dyM))).toFloat()
+                return AngleMath.normalizeDeg(Math.toDegrees(atan2(dxM, -dyM)).toFloat())
             }
             return segHeadingDeg[findSegIndex(s)]
         }
@@ -205,7 +212,7 @@ class LocationSmoother(private val config: Config = Config()) {
                     val dyM = (wy[i + 1] - wy[i]) * mPerWorld
                     val len = hypot(dxM, dyM)
                     cum[i + 1] = cum[i] + len
-                    segH[i] = if (len > 1e-3) AngleMath.normalizeDeg(Math.toDegrees(atan2(dxM, -dyM))).toFloat() else Float.NaN
+                    segH[i] = if (len > 1e-3) AngleMath.normalizeDeg(Math.toDegrees(atan2(dxM, -dyM)).toFloat()) else Float.NaN
                 }
                 fillDegenerateHeadings(segH)
                 return LocalPolyline(wx, wy, cum, segH)
@@ -230,7 +237,14 @@ class LocationSmoother(private val config: Config = Config()) {
         val path: LocalPolyline,
         val endPoly: RoadPolyline,
         val endRoadClass: String,
+        val endSegHeadingDeg: Float,
         val score: Double,
+    )
+
+    private data class CreepStreakUpdate(
+        val streak: Int,
+        val prevWx: Double,
+        val prevWy: Double,
     )
 
     private class Trajectory(
@@ -246,6 +260,7 @@ class LocationSmoother(private val config: Config = Config()) {
         val startHeadingDeg: Float,
         val driveHeadingStaticDeg: Float?,
         val stationaryTargetHeadingDeg: Float,
+        val deviceHeadingDeg: Float? = null,
         val useDynamicTangent: Boolean,
         val snappedToRoad: Boolean,
         val latDxWorld: Double,
@@ -271,6 +286,17 @@ class LocationSmoother(private val config: Config = Config()) {
     private var anchorWx = 0.0
     private var anchorWy = 0.0
     private var isStationary = false
+    private var stationaryPrevFixWx = 0.0
+    private var stationaryPrevFixWy = 0.0
+    private var hasStationaryPrevFix = false
+    private var stationaryMoveStreak = 0
+    private var nullAnchorWx = 0.0
+    private var nullAnchorWy = 0.0
+    private var nullPrevFixWx = 0.0
+    private var nullPrevFixWy = 0.0
+    private var nullDwellStartMs = Long.MIN_VALUE
+    private var nullDwellFixCount = 0
+    private var nullCreepStreak = 0
     private var latestDeviceHeadingDeg: Float? = null
 
     private var lastRoutePlanRef: java.lang.ref.WeakReference<RoutePlan>? = null
@@ -318,6 +344,35 @@ class LocationSmoother(private val config: Config = Config()) {
                 anchorWx = rawFixWx
                 anchorWy = fixWy
                 isStationary = cleanSpeed != null && cleanSpeed < config.stationaryEnterSpeedMps
+                if (isStationary) {
+                    stationaryPrevFixWx = rawFixWx
+                    stationaryPrevFixWy = fixWy
+                    hasStationaryPrevFix = true
+                    stationaryMoveStreak = 0
+                    nullDwellStartMs = Long.MIN_VALUE
+                    nullDwellFixCount = 0
+                    nullCreepStreak = 0
+                } else if (cleanSpeed == null) {
+                    stationaryPrevFixWx = 0.0
+                    stationaryPrevFixWy = 0.0
+                    hasStationaryPrevFix = false
+                    stationaryMoveStreak = 0
+                    nullAnchorWx = rawFixWx
+                    nullAnchorWy = fixWy
+                    nullPrevFixWx = rawFixWx
+                    nullPrevFixWy = fixWy
+                    nullDwellStartMs = effNowMs
+                    nullDwellFixCount = 0
+                    nullCreepStreak = 0
+                } else {
+                    stationaryPrevFixWx = 0.0
+                    stationaryPrevFixWy = 0.0
+                    hasStationaryPrevFix = false
+                    stationaryMoveStreak = 0
+                    nullDwellStartMs = Long.MIN_VALUE
+                    nullDwellFixCount = 0
+                    nullCreepStreak = 0
+                }
 
                 val routeSnap = if (routeIdx != null) {
                     val snapMax = snapThresholdM(cleanAccM)
@@ -350,6 +405,7 @@ class LocationSmoother(private val config: Config = Config()) {
                     startHeadingDeg = initHeading,
                     driveHeadingStaticDeg = initHeading,
                     stationaryTargetHeadingDeg = initHeading,
+                    deviceHeadingDeg = latestDeviceHeadingDeg,
                     useDynamicTangent = false,
                     snappedToRoad = false,
                     latDxWorld = 0.0,
@@ -364,6 +420,8 @@ class LocationSmoother(private val config: Config = Config()) {
             val curWy = Mercator.latToY(cur.lat)
             val fixWxUnwrapped = unwrapNear(rawFixWx, curWx)
             val distFromCurM = worldDistanceM(curWx, curWy, fixWxUnwrapped, fixWy)
+            val oldPrevFixWx = prevFixWx
+            val oldPrevFixWy = prevFixWy
             val prevFixWxUnwrapped = unwrapNear(prevFixWx, rawFixWx)
             val distFromPrevFixM = worldDistanceM(prevFixWxUnwrapped, prevFixWy, rawFixWx, fixWy)
 
@@ -383,11 +441,40 @@ class LocationSmoother(private val config: Config = Config()) {
 
             // 1. Teleport check (highest priority)
             val isTeleport = distFromCurM > config.teleportDistanceM ||
-                (dtFixSec > 0.0 && distFromCurM > config.teleportSpeedMinDistM &&
-                    (distFromCurM / dtFixSec) > config.teleportImpliedSpeedMps)
+                (dtFixSec > 0.0 && distFromPrevFixM > config.teleportSpeedMinDistM &&
+                    (distFromPrevFixM / dtFixSec) > config.teleportImpliedSpeedMps)
 
             if (isTeleport) {
                 isStationary = cleanSpeed != null && cleanSpeed < config.stationaryEnterSpeedMps
+                if (isStationary) {
+                    stationaryPrevFixWx = rawFixWx
+                    stationaryPrevFixWy = fixWy
+                    hasStationaryPrevFix = true
+                    stationaryMoveStreak = 0
+                    nullDwellStartMs = Long.MIN_VALUE
+                    nullDwellFixCount = 0
+                    nullCreepStreak = 0
+                } else if (cleanSpeed == null) {
+                    stationaryPrevFixWx = 0.0
+                    stationaryPrevFixWy = 0.0
+                    hasStationaryPrevFix = false
+                    stationaryMoveStreak = 0
+                    nullAnchorWx = rawFixWx
+                    nullAnchorWy = fixWy
+                    nullPrevFixWx = rawFixWx
+                    nullPrevFixWy = fixWy
+                    nullDwellStartMs = effNowMs
+                    nullDwellFixCount = 0
+                    nullCreepStreak = 0
+                } else {
+                    stationaryPrevFixWx = 0.0
+                    stationaryPrevFixWy = 0.0
+                    hasStationaryPrevFix = false
+                    stationaryMoveStreak = 0
+                    nullDwellStartMs = Long.MIN_VALUE
+                    nullDwellFixCount = 0
+                    nullCreepStreak = 0
+                }
                 lastMatchedRoadClass = null
                 lastMatchedPoly = null
 
@@ -420,6 +507,7 @@ class LocationSmoother(private val config: Config = Config()) {
                     startHeadingDeg = snapHeading,
                     driveHeadingStaticDeg = snapHeading,
                     stationaryTargetHeadingDeg = snapHeading,
+                    deviceHeadingDeg = latestDeviceHeadingDeg,
                     useDynamicTangent = false,
                     snappedToRoad = teleportSnap != null,
                     latDxWorld = 0.0,
@@ -433,41 +521,92 @@ class LocationSmoother(private val config: Config = Config()) {
             if (isStationary) {
                 val anchorUnwrapped = unwrapNear(anchorWx, rawFixWx)
                 val distFromAnchorM = worldDistanceM(anchorUnwrapped, anchorWy, rawFixWx, fixWy)
+                if (hasStationaryPrevFix) {
+                    val upd = updateOutwardCreepStreak(
+                        anchorWx = anchorWx,
+                        anchorWy = anchorWy,
+                        prevWx = stationaryPrevFixWx,
+                        prevWy = stationaryPrevFixWy,
+                        fixWx = rawFixWx,
+                        fixWy = fixWy,
+                        currentStreak = stationaryMoveStreak,
+                    )
+                    stationaryMoveStreak = upd.streak
+                    stationaryPrevFixWx = upd.prevWx
+                    stationaryPrevFixWy = upd.prevWy
+                } else {
+                    stationaryPrevFixWx = rawFixWx
+                    stationaryPrevFixWy = fixWy
+                    hasStationaryPrevFix = true
+                    stationaryMoveStreak = if (distFromAnchorM >= 0.3) 1 else 0
+                }
                 val exitDistM = max(
                     config.stationaryExitMinDistM,
                     min(cleanAccM.toDouble() * 0.45, 7.5),
                 )
-                val shouldExit = (cleanSpeed != null && cleanSpeed >= config.stationaryExitSpeedMps &&
-                    distFromAnchorM >= config.stationaryExitMovingDistM) ||
+                val shouldExit =
+                    (cleanSpeed != null && cleanSpeed >= config.stationaryExitSpeedMps &&
+                        distFromAnchorM >= config.stationaryExitMovingDistM) ||
+                    (cleanSpeed != null && cleanSpeed >= config.stationaryCreepSpeedMps &&
+                        stationaryMoveStreak >= 2 &&
+                        distFromAnchorM >= config.stationaryCreepExitMinDistM) ||
+                    (cleanSpeed == null &&
+                        ((stationaryMoveStreak >= 3 && distFromAnchorM >= config.stationaryNullCreepDistM) ||
+                            (stationaryMoveStreak >= 2 && distFromAnchorM >= config.stationaryNullCreepTwoStepDistM))) ||
                     distFromAnchorM >= exitDistM
 
                 if (!shouldExit) {
                     // Hold stationary anchor, update accuracy/compass only if valid & outside deadband
                     val prevTraj = trajectory!!
+                    val posAnimating = effNowMs < prevTraj.posEndMs
                     val holdHeadingTarget = latestDeviceHeadingDeg ?: prevTraj.stationaryTargetHeadingDeg
-                    val hDiff = abs(AngleMath.shortestDeltaDeg(cur.headingDeg, holdHeadingTarget))
                     val headingAnimating = effNowMs < prevTraj.headingEndMs
-                    val newHeadingStartMs = if (headingAnimating) prevTraj.headingStartMs else effNowMs
-                    val newHeadingEndMs = when {
-                        headingAnimating -> prevTraj.headingEndMs
-                        hDiff >= config.stationaryHeadingDeadbandDeg && latestDeviceHeadingDeg != null ->
-                            effNowMs + config.deviceHeadingGlideMs
-                        else -> effNowMs
+                    val targetChangedInFlight = headingAnimating && latestDeviceHeadingDeg != null &&
+                        abs(AngleMath.shortestDeltaDeg(prevTraj.stationaryTargetHeadingDeg, holdHeadingTarget)) >=
+                        config.stationaryHeadingDeadbandDeg
+                    val hDiff = abs(AngleMath.shortestDeltaDeg(cur.headingDeg, holdHeadingTarget))
+
+                    val newHeadingStartMs: Long
+                    val newHeadingEndMs: Long
+                    val newStartHeading: Float
+                    val newTargetHeading: Float
+                    if (headingAnimating && !targetChangedInFlight) {
+                        newHeadingStartMs = prevTraj.headingStartMs
+                        newHeadingEndMs = prevTraj.headingEndMs
+                        newStartHeading = prevTraj.startHeadingDeg
+                        newTargetHeading = prevTraj.stationaryTargetHeadingDeg
+                    } else if (latestDeviceHeadingDeg != null &&
+                        (targetChangedInFlight || hDiff >= config.stationaryHeadingDeadbandDeg)
+                    ) {
+                        newHeadingStartMs = effNowMs
+                        newHeadingEndMs = effNowMs + config.deviceHeadingGlideMs
+                        newStartHeading = cur.headingDeg
+                        newTargetHeading = holdHeadingTarget
+                    } else {
+                        newHeadingStartMs = effNowMs
+                        newHeadingEndMs = effNowMs
+                        newStartHeading = cur.headingDeg
+                        newTargetHeading = cur.headingDeg
                     }
-                    val staticPath = LocalPolyline.fromUnwrappedPairs(doubleArrayOf(anchorWx, anchorWy, anchorWx, anchorWy), 2)
+                    val staticPath = if (posAnimating) {
+                        prevTraj.localPath!!
+                    } else {
+                        LocalPolyline.fromUnwrappedPairs(doubleArrayOf(anchorWx, anchorWy, anchorWx, anchorWy), 2)
+                    }
                     trajectory = Trajectory(
                         mode = GlideMode.STATIONARY,
-                        startMs = effNowMs,
-                        posEndMs = effNowMs,
+                        startMs = if (posAnimating) prevTraj.startMs else effNowMs,
+                        posEndMs = if (posAnimating) prevTraj.posEndMs else effNowMs,
                         headingStartMs = newHeadingStartMs,
                         headingEndMs = newHeadingEndMs,
-                        startAccuracyM = cur.accuracyM,
+                        startAccuracyM = if (posAnimating) prevTraj.startAccuracyM else cur.accuracyM,
                         targetAccuracyM = cleanAccM,
-                        startSpeedMps = 0f,
+                        startSpeedMps = if (posAnimating) prevTraj.startSpeedMps else 0f,
                         targetSpeedMps = 0f,
-                        startHeadingDeg = if (headingAnimating) prevTraj.startHeadingDeg else cur.headingDeg,
+                        startHeadingDeg = newStartHeading,
                         driveHeadingStaticDeg = null,
-                        stationaryTargetHeadingDeg = if (newHeadingEndMs > effNowMs) holdHeadingTarget else cur.headingDeg,
+                        stationaryTargetHeadingDeg = newTargetHeading,
+                        deviceHeadingDeg = latestDeviceHeadingDeg,
                         useDynamicTangent = false,
                         snappedToRoad = false,
                         latDxWorld = 0.0,
@@ -477,37 +616,132 @@ class LocationSmoother(private val config: Config = Config()) {
                     return
                 } else {
                     isStationary = false
+                    stationaryMoveStreak = 0
+                    hasStationaryPrevFix = false
+                    nullAnchorWx = rawFixWx
+                    nullAnchorWy = fixWy
+                    nullPrevFixWx = rawFixWx
+                    nullPrevFixWy = fixWy
+                    nullDwellStartMs = effNowMs
+                    nullDwellFixCount = 0
+                    nullCreepStreak = 0
                 }
             } else {
-                val lowSpeed = cleanSpeed == null || cleanSpeed < config.stationaryEnterSpeedMps
-                if (lowSpeed && distFromCurM <= config.stationaryEnterDistM) {
+                var shouldEnterStationary = false
+                var targetAnchorWx = curWx
+                var targetAnchorWy = curWy
+
+                if (cleanSpeed != null) {
+                    nullDwellStartMs = Long.MIN_VALUE
+                    nullDwellFixCount = 0
+                    nullCreepStreak = 0
+                    if (cleanSpeed < config.stationaryEnterSpeedMps && distFromCurM <= config.stationaryEnterDistM) {
+                        shouldEnterStationary = true
+                        val prevTraj = trajectory!!
+                        val wasMoving = cur.speedMps >= config.stationaryEnterSpeedMps || effNowMs < prevTraj.posEndMs
+                        if (wasMoving) {
+                            targetAnchorWx = rawFixWx
+                            targetAnchorWy = fixWy
+                        }
+                    }
+                } else {
+                    if (nullDwellStartMs == Long.MIN_VALUE) {
+                        nullAnchorWx = rawFixWx
+                        nullAnchorWy = fixWy
+                        nullPrevFixWx = rawFixWx
+                        nullPrevFixWy = fixWy
+                        nullDwellStartMs = effNowMs
+                        nullDwellFixCount = 0
+                        nullCreepStreak = 0
+                    } else {
+                        val distFromNullAnchorM = worldDistanceM(
+                            unwrapNear(nullAnchorWx, rawFixWx),
+                            nullAnchorWy,
+                            rawFixWx,
+                            fixWy,
+                        )
+                        val upd = updateOutwardCreepStreak(
+                            anchorWx = nullAnchorWx,
+                            anchorWy = nullAnchorWy,
+                            prevWx = nullPrevFixWx,
+                            prevWy = nullPrevFixWy,
+                            fixWx = rawFixWx,
+                            fixWy = fixWy,
+                            currentStreak = nullCreepStreak,
+                        )
+                        if (distFromNullAnchorM > config.stationaryEnterDistM || upd.streak >= 2) {
+                            nullAnchorWx = rawFixWx
+                            nullAnchorWy = fixWy
+                            nullPrevFixWx = rawFixWx
+                            nullPrevFixWy = fixWy
+                            nullDwellStartMs = effNowMs
+                            nullDwellFixCount = 0
+                            nullCreepStreak = 0
+                        } else {
+                            nullPrevFixWx = upd.prevWx
+                            nullPrevFixWy = upd.prevWy
+                            nullCreepStreak = upd.streak
+                            nullDwellFixCount++
+                            if (effNowMs - nullDwellStartMs >= config.stationaryNullDwellMs && nullDwellFixCount >= 2) {
+                                shouldEnterStationary = true
+                                val oldPrevUnwrapped = unwrapNear(oldPrevFixWx, rawFixWx)
+                                targetAnchorWx = wrapWx((oldPrevUnwrapped + rawFixWx) * 0.5)
+                                targetAnchorWy = ((oldPrevFixWy + fixWy) * 0.5).coerceIn(0.0, 1.0)
+                            }
+                        }
+                    }
+                }
+
+                if (shouldEnterStationary) {
                     isStationary = true
-                    anchorWx = curWx
-                    anchorWy = curWy
-                    val prevTraj = trajectory!!
+                    stationaryPrevFixWx = rawFixWx
+                    stationaryPrevFixWy = fixWy
+                    hasStationaryPrevFix = true
+                    stationaryMoveStreak = 0
+                    nullDwellStartMs = Long.MIN_VALUE
+                    nullDwellFixCount = 0
+                    nullCreepStreak = 0
+
+                    anchorWx = targetAnchorWx
+                    anchorWy = targetAnchorWy
+
+                    val curUnwrappedWx = unwrapNear(curWx, targetAnchorWx)
+                    val settleDistM = worldDistanceM(curUnwrappedWx, curWy, targetAnchorWx, targetAnchorWy)
+                    val shouldSettle = settleDistM > 0.3 || cur.speedMps >= config.stationaryEnterSpeedMps
+                    val settleMs = if (!shouldSettle) {
+                        0L
+                    } else {
+                        val avgDecelSpeed = max(cur.speedMps.toDouble() * 0.5, 1.5)
+                        (settleDistM / avgDecelSpeed * 1000.0).roundToLong()
+                            .coerceIn(config.stationarySettleMinMs, config.stationarySettleMaxMs)
+                    }
+
                     val holdTarget = latestDeviceHeadingDeg ?: cur.headingDeg
                     val hDiff = abs(AngleMath.shortestDeltaDeg(cur.headingDeg, holdTarget))
-                    val keepHeadingAnim = effNowMs < prevTraj.headingEndMs
-                    val newHEnd = when {
-                        keepHeadingAnim -> prevTraj.headingEndMs
-                        hDiff >= config.stationaryHeadingDeadbandDeg && latestDeviceHeadingDeg != null ->
-                            effNowMs + config.deviceHeadingGlideMs
-                        else -> effNowMs
+                    val shouldGlideHeading = latestDeviceHeadingDeg != null && hDiff >= config.stationaryHeadingDeadbandDeg
+                    val newHEnd = if (shouldGlideHeading) effNowMs + config.deviceHeadingGlideMs else effNowMs
+                    val staticPath = if (settleMs > 0L) {
+                        LocalPolyline.fromUnwrappedPairs(
+                            doubleArrayOf(curUnwrappedWx, curWy, targetAnchorWx, targetAnchorWy),
+                            2,
+                        )
+                    } else {
+                        LocalPolyline.fromUnwrappedPairs(doubleArrayOf(anchorWx, anchorWy, anchorWx, anchorWy), 2)
                     }
-                    val staticPath = LocalPolyline.fromUnwrappedPairs(doubleArrayOf(anchorWx, anchorWy, anchorWx, anchorWy), 2)
                     trajectory = Trajectory(
                         mode = GlideMode.STATIONARY,
                         startMs = effNowMs,
-                        posEndMs = effNowMs,
-                        headingStartMs = if (keepHeadingAnim) prevTraj.headingStartMs else effNowMs,
+                        posEndMs = effNowMs + settleMs,
+                        headingStartMs = effNowMs,
                         headingEndMs = newHEnd,
                         startAccuracyM = cur.accuracyM,
                         targetAccuracyM = cleanAccM,
-                        startSpeedMps = 0f,
+                        startSpeedMps = if (settleMs > 0L) cur.speedMps else 0f,
                         targetSpeedMps = 0f,
-                        startHeadingDeg = if (keepHeadingAnim) prevTraj.startHeadingDeg else cur.headingDeg,
+                        startHeadingDeg = cur.headingDeg,
                         driveHeadingStaticDeg = null,
-                        stationaryTargetHeadingDeg = if (newHEnd > effNowMs) holdTarget else cur.headingDeg,
+                        stationaryTargetHeadingDeg = if (shouldGlideHeading) holdTarget else cur.headingDeg,
+                        deviceHeadingDeg = latestDeviceHeadingDeg,
                         useDynamicTangent = false,
                         snappedToRoad = false,
                         latDxWorld = 0.0,
@@ -532,6 +766,7 @@ class LocationSmoother(private val config: Config = Config()) {
                     fix = fix,
                     cleanAccM = cleanAccM,
                     cleanBearing = cleanBearing,
+                    motionBearing = motionBearing,
                     effectiveSpeedMps = effectiveSpeedMps,
                     cur = cur,
                     curWx = curWx,
@@ -575,10 +810,22 @@ class LocationSmoother(private val config: Config = Config()) {
                     lastMatchedRoadClass = roadMatch.endRoadClass
                     lastMatchedPoly = roadMatch.endPoly
                     val path = roadMatch.path
-                    val latDx = curWx - path.wx[0]
+                    val latDx = wrapDeltaWx(curWx - path.wx[0])
                     val latDy = curWy - path.wy[0]
                     anchorWx = wrapWx(path.wx[path.wx.lastIndex])
                     anchorWy = path.wy[path.wy.lastIndex].coerceIn(0.0, 1.0)
+                    val alignedEndSegHeading = if (roadMatch.endPoly.isOneway ||
+                        abs(AngleMath.shortestDeltaDeg(cur.headingDeg, roadMatch.endSegHeadingDeg)) <= 90f
+                    ) {
+                        roadMatch.endSegHeadingDeg
+                    } else {
+                        AngleMath.normalizeDeg(roadMatch.endSegHeadingDeg + 180f)
+                    }
+                    val roadStaticHeading = when {
+                        cleanBearing != null && (effectiveSpeedMps >= 1.5f || distFromCurM < 2.0) -> cleanBearing
+                        motionBearing != null -> motionBearing
+                        else -> alignedEndSegHeading
+                    }
                     trajectory = Trajectory(
                         mode = GlideMode.ROAD,
                         startMs = effNowMs,
@@ -590,8 +837,9 @@ class LocationSmoother(private val config: Config = Config()) {
                         startSpeedMps = cur.speedMps,
                         targetSpeedMps = effectiveSpeedMps,
                         startHeadingDeg = cur.headingDeg,
-                        driveHeadingStaticDeg = null,
+                        driveHeadingStaticDeg = roadStaticHeading,
                         stationaryTargetHeadingDeg = cur.headingDeg,
+                        deviceHeadingDeg = latestDeviceHeadingDeg,
                         useDynamicTangent = path.totalLengthM > 0.5,
                         snappedToRoad = true,
                         latDxWorld = latDx,
@@ -627,6 +875,7 @@ class LocationSmoother(private val config: Config = Config()) {
                 startHeadingDeg = cur.headingDeg,
                 driveHeadingStaticDeg = driveH,
                 stationaryTargetHeadingDeg = cur.headingDeg,
+                deviceHeadingDeg = latestDeviceHeadingDeg,
                 useDynamicTangent = false,
                 snappedToRoad = false,
                 latDxWorld = 0.0,
@@ -652,12 +901,11 @@ class LocationSmoother(private val config: Config = Config()) {
                 return
             }
 
-            val currentTargetOrRendered = if (effNowMs < traj.headingEndMs) traj.stationaryTargetHeadingDeg else cur.headingDeg
-            if (abs(AngleMath.shortestDeltaDeg(currentTargetOrRendered, normalized)) < config.stationaryHeadingDeadbandDeg) {
-                return
-            }
-
             if (traj.mode == GlideMode.STATIONARY) {
+                val currentTargetOrRendered = if (effNowMs < traj.headingEndMs) traj.stationaryTargetHeadingDeg else cur.headingDeg
+                if (abs(AngleMath.shortestDeltaDeg(currentTargetOrRendered, normalized)) < config.stationaryHeadingDeadbandDeg) {
+                    return
+                }
                 trajectory = Trajectory(
                     mode = GlideMode.STATIONARY,
                     startMs = traj.startMs,
@@ -671,13 +919,18 @@ class LocationSmoother(private val config: Config = Config()) {
                     startHeadingDeg = cur.headingDeg,
                     driveHeadingStaticDeg = traj.driveHeadingStaticDeg,
                     stationaryTargetHeadingDeg = normalized,
+                    deviceHeadingDeg = normalized,
                     useDynamicTangent = false,
                     snappedToRoad = traj.snappedToRoad,
                     latDxWorld = 0.0,
                     latDyWorld = 0.0,
                     localPath = traj.localPath,
                 )
-            } else if (cur.speedMps < config.compassToDriveLowSpeedMps) {
+            } else {
+                val refDevH = traj.deviceHeadingDeg ?: cur.headingDeg
+                if (abs(AngleMath.shortestDeltaDeg(refDevH, normalized)) < config.stationaryHeadingDeadbandDeg) {
+                    return
+                }
                 trajectory = Trajectory(
                     mode = traj.mode,
                     startMs = traj.startMs,
@@ -689,8 +942,9 @@ class LocationSmoother(private val config: Config = Config()) {
                     startSpeedMps = traj.startSpeedMps,
                     targetSpeedMps = traj.targetSpeedMps,
                     startHeadingDeg = cur.headingDeg,
-                    driveHeadingStaticDeg = normalized,
+                    driveHeadingStaticDeg = traj.driveHeadingStaticDeg,
                     stationaryTargetHeadingDeg = normalized,
+                    deviceHeadingDeg = normalized,
                     useDynamicTangent = traj.useDynamicTangent,
                     snappedToRoad = traj.snappedToRoad,
                     latDxWorld = traj.latDxWorld,
@@ -724,6 +978,17 @@ class LocationSmoother(private val config: Config = Config()) {
         anchorWx = 0.0
         anchorWy = 0.0
         isStationary = false
+        stationaryPrevFixWx = 0.0
+        stationaryPrevFixWy = 0.0
+        hasStationaryPrevFix = false
+        stationaryMoveStreak = 0
+        nullAnchorWx = 0.0
+        nullAnchorWy = 0.0
+        nullPrevFixWx = 0.0
+        nullPrevFixWy = 0.0
+        nullDwellStartMs = Long.MIN_VALUE
+        nullDwellFixCount = 0
+        nullCreepStreak = 0
         latestDeviceHeadingDeg = null
         lastRoutePlanRef = null
         lastRouteIndex = null
@@ -770,8 +1035,14 @@ class LocationSmoother(private val config: Config = Config()) {
             }
             GlideMode.STATIONARY -> {
                 val path = traj.localPath!!
-                outWx = wrapWx(path.wx[0])
-                outWy = path.wy[0].coerceIn(0.0, 1.0)
+                if (traj.posEndMs > traj.startMs && path.totalLengthM > 1e-6) {
+                    val (px, py) = path.worldPosAt(ePos * path.totalLengthM)
+                    outWx = wrapWx(px)
+                    outWy = py.coerceIn(0.0, 1.0)
+                } else {
+                    outWx = wrapWx(path.wx[0])
+                    outWy = path.wy[0].coerceIn(0.0, 1.0)
+                }
                 driveHeading = null
             }
         }
@@ -782,7 +1053,7 @@ class LocationSmoother(private val config: Config = Config()) {
         val targetHeadingNow: Float = if (traj.mode == GlideMode.STATIONARY) {
             traj.stationaryTargetHeadingDeg
         } else {
-            val devH = latestDeviceHeadingDeg
+            val devH = traj.deviceHeadingDeg
             val drvH = driveHeading
             when {
                 devH == null -> drvH ?: traj.startHeadingDeg
@@ -841,6 +1112,7 @@ class LocationSmoother(private val config: Config = Config()) {
         fix: GpsFix,
         cleanAccM: Float,
         cleanBearing: Float?,
+        motionBearing: Float?,
         effectiveSpeedMps: Float,
         cur: SmoothedPose,
         curWx: Double,
@@ -854,13 +1126,14 @@ class LocationSmoother(private val config: Config = Config()) {
         val snapMax = snapThresholdM(cleanAccM)
         val refH = when {
             cleanBearing != null && effectiveSpeedMps >= 1.5f -> cleanBearing
+            motionBearing != null && distFromCurM >= 4.0 && effectiveSpeedMps >= 1.5f -> motionBearing
             effectiveSpeedMps >= 1.5f -> cur.headingDeg
             else -> cleanBearing
         }
         val prevS = lastRouteS
         val snap = if (prevS != null) {
             val maxForwardM = max(150.0, effectiveSpeedMps * dtSec * 3.0 + 50.0).coerceAtMost(1500.0)
-            routeIdx.snapLocal(
+            val localSnap = routeIdx.snapLocal(
                 lat = fix.lat,
                 lon = fix.lon,
                 prevArcLengthM = prevS,
@@ -868,12 +1141,29 @@ class LocationSmoother(private val config: Config = Config()) {
                 maxForwardM = maxForwardM,
                 refHeadingDeg = refH,
                 maxSnapDistM = snapMax,
-            ) ?: routeIdx.snapGlobal(
-                lat = fix.lat,
-                lon = fix.lon,
-                refHeadingDeg = refH,
-                maxSnapDistM = snapMax,
             )
+            if (localSnap == null) {
+                routeIdx.snapGlobal(
+                    lat = fix.lat,
+                    lon = fix.lon,
+                    refHeadingDeg = refH,
+                    maxSnapDistM = snapMax,
+                )
+            } else if (refH != null && shouldCheckGlobalRouteRecovery(localSnap, prevS, refH, effectiveSpeedMps, distFromCurM)) {
+                val globalSnap = routeIdx.snapGlobal(
+                    lat = fix.lat,
+                    lon = fix.lon,
+                    refHeadingDeg = refH,
+                    maxSnapDistM = snapMax,
+                )
+                if (globalSnap != null && isBetterGlobalRouteRecovery(globalSnap, localSnap, refH)) {
+                    globalSnap
+                } else {
+                    localSnap
+                }
+            } else {
+                localSnap
+            }
         } else {
             routeIdx.snapGlobal(
                 lat = fix.lat,
@@ -889,6 +1179,14 @@ class LocationSmoother(private val config: Config = Config()) {
         }
 
         // Project curPose onto local route window around snap.arcLengthM for C0 continuity
+        val prevMode = trajectory?.mode
+        val curRefH = when {
+            prevMode == GlideMode.ROUTE -> cur.headingDeg
+            prevMode == GlideMode.ROAD && cur.speedMps >= config.compassToDriveHighSpeedMps -> cur.headingDeg
+            effectiveSpeedMps >= 1.5f && cleanBearing != null -> cleanBearing
+            effectiveSpeedMps >= 1.5f && motionBearing != null -> motionBearing
+            else -> snap.tangentHeadingDeg
+        }
         val window = max(120.0, distFromCurM + 50.0)
         val curSnap = routeIdx.snapLocal(
             lat = cur.lat,
@@ -896,8 +1194,9 @@ class LocationSmoother(private val config: Config = Config()) {
             prevArcLengthM = snap.arcLengthM,
             maxBackM = window,
             maxForwardM = window,
-            refHeadingDeg = null,
+            refHeadingDeg = curRefH,
             maxSnapDistM = snapMax * 1.5,
+            penalizeBackward = false,
         )
 
         if (curSnap == null) {
@@ -939,6 +1238,7 @@ class LocationSmoother(private val config: Config = Config()) {
             startHeadingDeg = cur.headingDeg,
             driveHeadingStaticDeg = snap.tangentHeadingDeg,
             stationaryTargetHeadingDeg = cur.headingDeg,
+            deviceHeadingDeg = latestDeviceHeadingDeg,
             useDynamicTangent = routeIdx.totalLengthM > 1.0,
             snappedToRoad = true,
             latDxWorld = latDx,
@@ -948,6 +1248,78 @@ class LocationSmoother(private val config: Config = Config()) {
             routeTargetS = targetS,
             routeReverse = reverse,
         )
+    }
+
+    private fun shouldCheckGlobalRouteRecovery(
+        localSnap: app.minemaps.engine.routing.RouteProjection,
+        prevS: Double,
+        refH: Float,
+        effectiveSpeedMps: Float,
+        distFromCurM: Double,
+    ): Boolean {
+        val localHDiff = abs(AngleMath.shortestDeltaDeg(refH, localSnap.tangentHeadingDeg))
+        if (localHDiff > 75f) return true
+        return effectiveSpeedMps >= 1.5f &&
+            distFromCurM >= 4.0 &&
+            localSnap.arcLengthM < prevS - config.routeBackwardSlopM &&
+            localHDiff > 55f
+    }
+
+    private fun isBetterGlobalRouteRecovery(
+        globalSnap: app.minemaps.engine.routing.RouteProjection,
+        localSnap: app.minemaps.engine.routing.RouteProjection,
+        refH: Float,
+    ): Boolean {
+        val globalHDiff = abs(AngleMath.shortestDeltaDeg(refH, globalSnap.tangentHeadingDeg))
+        if (globalHDiff >= 50f) return false
+        val localHDiff = abs(AngleMath.shortestDeltaDeg(refH, localSnap.tangentHeadingDeg))
+        val localScore = localSnap.distanceM + RouteGeometryIndex.headingPenaltyM(localHDiff.toDouble())
+        val globalScore = globalSnap.distanceM + RouteGeometryIndex.headingPenaltyM(globalHDiff.toDouble())
+        return globalScore + 8.0 < localScore
+    }
+
+    private fun updateOutwardCreepStreak(
+        anchorWx: Double,
+        anchorWy: Double,
+        prevWx: Double,
+        prevWy: Double,
+        fixWx: Double,
+        fixWy: Double,
+        currentStreak: Int,
+    ): CreepStreakUpdate {
+        val anchorUnwrappedWx = unwrapNear(anchorWx, fixWx)
+        val prevUnwrappedWx = unwrapNear(prevWx, fixWx)
+        val midLat = Mercator.yToLat(((anchorWy + fixWy) * 0.5).coerceIn(0.0, 1.0))
+        val mPerWorld = metersPerWorldAtLat(midLat)
+
+        val aToFixX = (fixWx - anchorUnwrappedWx) * mPerWorld
+        val aToFixY = (fixWy - anchorWy) * mPerWorld
+        val distFromAnchorM = hypot(aToFixX, aToFixY)
+        if (distFromAnchorM < 0.3) {
+            return CreepStreakUpdate(0, fixWx, fixWy)
+        }
+
+        val stepX = (fixWx - prevUnwrappedWx) * mPerWorld
+        val stepY = (fixWy - prevWy) * mPerWorld
+        val stepDistM = hypot(stepX, stepY)
+        if (stepDistM < 0.25) {
+            return CreepStreakUpdate(currentStreak, prevWx, prevWy)
+        }
+
+        val aToPrevX = (prevUnwrappedWx - anchorUnwrappedWx) * mPerWorld
+        val aToPrevY = (prevWy - anchorWy) * mPerWorld
+        val prevDistFromAnchorM = hypot(aToPrevX, aToPrevY)
+        if (prevDistFromAnchorM < 0.3) {
+            return CreepStreakUpdate(currentStreak + 1, fixWx, fixWy)
+        }
+
+        val cosOutward = (aToPrevX * stepX + aToPrevY * stepY) / (prevDistFromAnchorM * stepDistM)
+        val nextStreak = if (cosOutward >= 0.5 && distFromAnchorM > prevDistFromAnchorM + 0.15) {
+            currentStreak + 1
+        } else {
+            0
+        }
+        return CreepStreakUpdate(nextStreak, fixWx, fixWy)
     }
 
     private fun matchRoadPath(
@@ -962,10 +1334,11 @@ class LocationSmoother(private val config: Config = Config()) {
         dispFromCurM: Double,
         motionBearing: Float?,
     ): RoadMatch? {
-        val midWx = wrapWx((curWx + fixWx) * 0.5)
+        val midWxUnwrapped = (curWx + fixWx) * 0.5
+        val midWxWrapped = wrapWx(midWxUnwrapped)
         val midWy = ((curWy + fixWy) * 0.5).coerceIn(0.0, 1.0)
         val queryRadiusM = (dispFromCurM * 0.6 + 45.0).coerceIn(50.0, 250.0)
-        val candidates = roadCache.queryNear(midWx, midWy, queryRadiusM)
+        val candidates = roadCache.queryNear(midWxWrapped, midWy, queryRadiusM)
         if (candidates.isEmpty()) return null
 
         val midLat = Mercator.yToLat(midWy)
@@ -979,7 +1352,7 @@ class LocationSmoother(private val config: Config = Config()) {
 
         for (poly in candidates) {
             if (poly.vertexCount < 2) continue
-            val shiftWx = unwrapNear(poly.pointsWxWy[0], midWx) - poly.pointsWxWy[0]
+            val shiftWx = unwrapNear(poly.pointsWxWy[0], midWxUnwrapped) - poly.pointsWxWy[0]
             val sp = projectOntoRoadPolyline(poly, shiftWx, curWx, curWy, mPerWorld)
             if (sp.distM <= startLimit) {
                 insertTopK(startCands, sp, 6)
@@ -1000,25 +1373,44 @@ class LocationSmoother(private val config: Config = Config()) {
 
         var bestMatch: RoadMatch? = null
 
-        // Type 1: Single polyline
+        // Type 1: Single polyline (and closed-loop seam wrap when endpoints meet)
         for (sp in startCands) {
             val ep = endCands.firstOrNull { it.poly === sp.poly } ?: continue
-            if (sp.poly.isOneway && ep.sM < sp.sM - 1.0) continue
-            val coords = extractSubPolyline(sp.poly, sp.shiftWx, sp.segIndex, sp.wx, sp.wy, sp.sM, ep.segIndex, ep.wx, ep.wy, ep.sM)
-            val local = LocalPolyline.fromUnwrappedPairs(coords.first, coords.second)
-            val candidate = evaluateRoadCandidate(
-                path = local,
-                startProj = sp,
-                endProj = ep,
-                isTwoSegment = false,
-                junctionGapM = 0.0,
-                dispFromCurM = dispFromCurM,
-                motionBearing = motionBearing,
-                refHeading = refHeading,
-                mPerWorld = mPerWorld,
-            )
-            if (candidate != null && (bestMatch == null || candidate.score < bestMatch.score)) {
-                bestMatch = candidate
+            val directAllowed = !(sp.poly.isOneway && ep.sM < sp.sM - 1.0)
+            if (directAllowed) {
+                val coords = extractSubPolyline(sp.poly, sp.shiftWx, sp.segIndex, sp.wx, sp.wy, sp.sM, ep.segIndex, ep.wx, ep.wy, ep.sM)
+                val local = LocalPolyline.fromUnwrappedPairs(coords.first, coords.second)
+                val candidate = evaluateRoadCandidate(
+                    path = local,
+                    startProj = sp,
+                    endProj = ep,
+                    isTwoSegment = false,
+                    junctionGapM = 0.0,
+                    dispFromCurM = dispFromCurM,
+                    motionBearing = motionBearing,
+                    refHeading = refHeading,
+                    mPerWorld = mPerWorld,
+                )
+                if (candidate != null && (bestMatch == null || candidate.score < bestMatch.score)) {
+                    bestMatch = candidate
+                }
+            }
+            val closedLoop = tryStitchClosedLoop(sp, ep, mPerWorld)
+            if (closedLoop != null) {
+                val candidate = evaluateRoadCandidate(
+                    path = closedLoop.first,
+                    startProj = sp,
+                    endProj = ep,
+                    isTwoSegment = false,
+                    junctionGapM = closedLoop.second,
+                    dispFromCurM = dispFromCurM,
+                    motionBearing = motionBearing,
+                    refHeading = refHeading,
+                    mPerWorld = mPerWorld,
+                )
+                if (candidate != null && (bestMatch == null || candidate.score < bestMatch.score)) {
+                    bestMatch = candidate
+                }
             }
         }
 
@@ -1045,6 +1437,58 @@ class LocationSmoother(private val config: Config = Config()) {
         }
 
         return bestMatch
+    }
+
+    private fun tryStitchClosedLoop(
+        sp: PolyProjection,
+        ep: PolyProjection,
+        mPerWorld: Double,
+    ): Pair<LocalPolyline, Double>? {
+        val poly = sp.poly
+        if (poly.vertexCount < 3 || poly.totalLengthWorld * mPerWorld <= 1.0) return null
+        val pts = poly.pointsWxWy
+        val lastIdx = poly.vertexCount - 1
+        val v0x = pts[0] + sp.shiftWx
+        val v0y = pts[1]
+        val vNx = pts[lastIdx * 2] + sp.shiftWx
+        val vNy = pts[lastIdx * 2 + 1]
+        val loopGapM = hypot((vNx - v0x) * mPerWorld, (vNy - v0y) * mPerWorld)
+        if (loopGapM > config.roadMaxJunctionGapM) return null
+
+        val totalLenM = poly.totalLengthWorld * mPerWorld
+        val combined = when {
+            ep.sM < sp.sM - 1.0 -> {
+                // Forward wrap across v_{N-1} -> v_0: [sp -> v_{N-1}] + [v_0 -> ep]
+                val segA = extractSubPolyline(
+                    poly, sp.shiftWx,
+                    sp.segIndex, sp.wx, sp.wy, sp.sM,
+                    lastIdx - 1, vNx, vNy, totalLenM,
+                )
+                val segB = extractSubPolyline(
+                    poly, ep.shiftWx,
+                    0, v0x, v0y, 0.0,
+                    ep.segIndex, ep.wx, ep.wy, ep.sM,
+                )
+                concatCoords(segA.first, segA.second, segB.first, segB.second)
+            }
+            !poly.isOneway && sp.sM < ep.sM - 1.0 -> {
+                // Reverse wrap across v_0 -> v_{N-1} on two-way closed loop: [sp -> v_0] + [v_{N-1} -> ep]
+                val segA = extractSubPolyline(
+                    poly, sp.shiftWx,
+                    sp.segIndex, sp.wx, sp.wy, sp.sM,
+                    0, v0x, v0y, 0.0,
+                )
+                val segB = extractSubPolyline(
+                    poly, ep.shiftWx,
+                    lastIdx - 1, vNx, vNy, totalLenM,
+                    ep.segIndex, ep.wx, ep.wy, ep.sM,
+                )
+                concatCoords(segA.first, segA.second, segB.first, segB.second)
+            }
+            else -> return null
+        }
+        if (combined.second < 2) return null
+        return LocalPolyline.fromUnwrappedPairs(combined.first, combined.second) to loopGapM
     }
 
     private fun tryStitchTwoPolylines(
@@ -1170,6 +1614,7 @@ class LocationSmoother(private val config: Config = Config()) {
             path = path,
             endPoly = endProj.poly,
             endRoadClass = endProj.poly.roadClass,
+            endSegHeadingDeg = endProj.segHeadingDeg,
             score = score,
         )
     }
@@ -1390,7 +1835,7 @@ class LocationSmoother(private val config: Config = Config()) {
         fun worldBearingDeg(ax: Double, ay: Double, bx: Double, by: Double): Float {
             val dWx = wrapDeltaWx(bx - ax)
             val dWy = by - ay
-            return AngleMath.normalizeDeg(Math.toDegrees(atan2(dWx, -dWy))).toFloat()
+            return AngleMath.normalizeDeg(Math.toDegrees(atan2(dWx, -dWy)).toFloat())
         }
 
         fun fillDegenerateHeadings(segH: FloatArray) {
