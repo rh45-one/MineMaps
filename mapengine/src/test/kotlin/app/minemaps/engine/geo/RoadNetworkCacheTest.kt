@@ -331,5 +331,31 @@ class RoadNetworkCacheTest {
         assertFalse(cache.hasTile(z12Key), "Eldest tile should be evicted by maxBytes budget")
         assertTrue(cache.hasTile(k2))
     }
+
+    @Test
+    fun coarseRadiusQueryIgnoresUnrelatedHighZoomTilesAndFallsBackToLowerZoom() {
+        val cache = RoadNetworkCache()
+        val parisZ12 = TileKey(12, 2074, 1409)
+        val tokyoZ14 = TileKey(14, 14551, 6451)
+
+        cache.onTileDecoded(
+            parisZ12,
+            TestSupport.tile("transportation", TestSupport.line(intArrayOf(100, 100, 3900, 3900), mapOf("class" to "motorway"))),
+        )
+        cache.onTileDecoded(
+            tokyoZ14,
+            TestSupport.tile("transportation", TestSupport.line(intArrayOf(100, 100, 3900, 3900), mapOf("class" to "primary"))),
+        )
+
+        val res = cache.queryNear(parisZ12.centerWorldX(), parisZ12.centerWorldY(), 20_000.0)
+        assertTrue(res.any { it.roadClass == "motorway" }, "Expected fallback to Paris z=12 motorway despite unrelated z=14 tile")
+        assertTrue(res.none { it.roadClass == "primary" }, "Unrelated Tokyo z=14 tile must not match Paris query")
+
+        // An overlapping empty z=14 tile at Paris should still stop zoom fallback at z=14
+        val parisZ14Empty = TileKey(14, 8296, 5636)
+        cache.onTileDecoded(parisZ14Empty, VectorTile.EMPTY)
+        val resAfterEmpty = cache.queryNear(parisZ12.centerWorldX(), parisZ12.centerWorldY(), 20_000.0)
+        assertTrue(resAfterEmpty.isEmpty(), "Overlapping empty z=14 tile should preserve zoom-shadowing at z=14")
+    }
 }
 

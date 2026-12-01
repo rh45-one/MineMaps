@@ -69,6 +69,46 @@ internal object GeoTestSupport {
         return hypot(px - cx, py - cy) to t
     }
 
+    fun wrappedMetersBetween(aLat: Double, aLon: Double, bLat: Double, bLon: Double): Double {
+        val dLat = (bLat - aLat) * 110_540.0
+        val dLonDeg = ((bLon - aLon + 540.0) % 360.0) - 180.0
+        val dLon = dLonDeg * 111_320.0 * cos(Math.toRadians((aLat + bLat) * 0.5))
+        return hypot(dLat, dLon)
+    }
+
+    fun wrappedPointToSegmentDistM(
+        pLat: Double,
+        pLon: Double,
+        aLat: Double,
+        aLon: Double,
+        bLat: Double,
+        bLon: Double,
+    ): Pair<Double, Double> {
+        val cosLat = cos(Math.toRadians((aLat + bLat + pLat) / 3.0))
+        val dLonBA = ((bLon - aLon + 540.0) % 360.0) - 180.0
+        val dLonPA = ((pLon - aLon + 540.0) % 360.0) - 180.0
+        val bx = dLonBA * 111_320.0 * cosLat
+        val by = (bLat - aLat) * 110_540.0
+        val px = dLonPA * 111_320.0 * cosLat
+        val py = (pLat - aLat) * 110_540.0
+        val lenSq = bx * bx + by * by
+        val t = if (lenSq <= 1e-9) 0.0 else ((px * bx + py * by) / lenSq).coerceIn(0.0, 1.0)
+        val cx = t * bx
+        val cy = t * by
+        return hypot(px - cx, py - cy) to t
+    }
+
+    fun wrappedPointToPolylineDistM(lat: Double, lon: Double, poly: List<LatLng>): Double {
+        if (poly.isEmpty()) return Double.POSITIVE_INFINITY
+        if (poly.size == 1) return wrappedMetersBetween(lat, lon, poly[0].lat, poly[0].lng)
+        var best = Double.POSITIVE_INFINITY
+        for (i in 0 until poly.size - 1) {
+            val (d, _) = wrappedPointToSegmentDistM(lat, lon, poly[i].lat, poly[i].lng, poly[i + 1].lat, poly[i + 1].lng)
+            if (d < best) best = d
+        }
+        return best
+    }
+
     fun pointToPolylineDistM(lat: Double, lon: Double, poly: List<LatLng>): Double {
         if (poly.isEmpty()) return Double.POSITIVE_INFINITY
         if (poly.size == 1) return RouteTracker.metersBetween(lat, lon, poly[0].lat, poly[0].lng)
