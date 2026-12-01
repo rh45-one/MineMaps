@@ -2,6 +2,7 @@ package app.minemaps.e2e
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import app.minemaps.car.StableArea
 import app.minemaps.data.Camera
 import app.minemaps.engine.art.TexturePack
 import app.minemaps.engine.geo.LatLng
@@ -271,10 +272,27 @@ class E2eEdgeCasesAndRendererTest {
             car.injectGps(teleportDest.lat, teleportDest.lng, 0f, 15f)
             val snapFrames = car.stepFrames(3)
             assertTrue(snapFrames.isNotEmpty(), "F6-03 Car emitted no snap frame")
-            val snapErr = E2eGeo.metersBetween(teleportDest.lat, teleportDest.lng, snapFrames.last().arrowLat, snapFrames.last().arrowLon)
+            val snapLast = snapFrames.last()
+            val snapErr = E2eGeo.metersBetween(teleportDest.lat, teleportDest.lng, snapLast.arrowLat, snapLast.arrowLon)
             assertTrue(snapErr <= 3.0, "F6-03 Car failed immediate snap: $snapErr m")
-            val camErr = E2eGeo.metersBetween(teleportDest.lat, teleportDest.lng, snapFrames.last().cameraLat, snapFrames.last().cameraLon)
-            assertTrue(camErr <= 50.0, "F6-03 Car follow camera did not snap to teleport destination: $camErr m")
+            val activeArea = StableArea.activeArea(car.visibleArea, car.stableArea)
+            val expectedCamPt = Viewport.forwardLookCenter(
+                Mercator.lonToX(teleportDest.lng),
+                Mercator.latToY(teleportDest.lat),
+                snapLast.cameraZoom,
+                activeArea?.height() ?: car.heightPx,
+                1f,
+                snapLast.cameraBearingDeg,
+                0.16 * snapLast.cameraPitchDeg / 38f,
+            )
+            val camErr = E2eGeo.metersBetween(
+                Mercator.yToLat(expectedCamPt.y),
+                Mercator.xToLon(expectedCamPt.x),
+                snapLast.cameraLat,
+                snapLast.cameraLon,
+            )
+            assertTrue(camErr <= 3.5, "F6-03 Car follow camera did not snap to forwardLookCenter: $camErr m")
+            assertEquals(car.widthPx / 2f, snapLast.arrowScreenX, 6f, "F6-03 Car arrow X not centered")
         } finally {
             car.close()
         }

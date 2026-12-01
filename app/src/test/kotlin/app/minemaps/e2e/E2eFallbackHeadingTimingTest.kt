@@ -4,6 +4,8 @@ import android.os.SystemClock
 import app.minemaps.data.Camera
 import app.minemaps.engine.data.NetState
 import app.minemaps.engine.geo.LatLng
+import app.minemaps.engine.geo.Mercator
+import app.minemaps.engine.geo.Viewport
 import app.minemaps.engine.routing.RoutePlan
 import app.minemaps.engine.routing.RouteStep
 import app.minemaps.engine.routing.TurnDirection
@@ -467,7 +469,7 @@ class E2eFallbackHeadingTimingTest {
     @Test
     fun f4_t1_04_curvedRoadHeadingDerivedWithoutGpsBearing() {
         val curve = E2eGeo.buildCircularArc(48.8566, 2.3522, radiusM = 80.0, startTangentDeg = 0.0, sweepDeg = 90.0, numPoints = 25)
-        val fixes = E2eGeo.samplePolylineAtMeters(curve, stepM = 10.0).take(8)
+        val fixes = E2eGeo.samplePolylineAtMeters(curve, stepM = 10.0).take(12)
         val network = E2eMockNetwork()
         val container = env.createContainer(network, Camera(curve[0].lat, curve[0].lng, 17.0))
         val phone = PhoneE2eSession.launch(env, container)
@@ -500,8 +502,11 @@ class E2eFallbackHeadingTimingTest {
             phone.injectGps(anchor.lat, anchor.lng, bearingDeg = null, speedMps = 0f)
             phone.stepFrames(35)
 
-            env.injectCompassHeading(5f, settleEvents = 8)
-            val frames = phone.stepFrames(45)
+            val frames = ArrayList<ReconstructedFrame>()
+            env.injectCompassHeading(5f, settleEvents = 8) {
+                phone.drawOnce()?.let { frames.add(it) }
+            }
+            frames += phone.stepFrames(35)
             E2eAssertions.assertShortestAngleProgression(
                 frames.map { it.arrowWorldHeadingDeg }, 355f, 5f,
                 maxStepDeg = 8f, forbiddenInterval = 25f..335f, minChangingFrames = 4, label = "F4-T1-05",
@@ -665,14 +670,14 @@ class E2eFallbackHeadingTimingTest {
         val car = CarE2eSession(env, container, bmMap)
         try {
             car.injectGps(fixes[0].first.lat, fixes[0].first.lng, fixes[0].second, 12f)
-            car.stepFrames(35)
             startOsrmRoute(container, network, curve)
             val frames = ArrayList<ReconstructedFrame>()
             for (i in 1 until fixes.size) {
                 val dtMs = ((timesS[i] - timesS[i - 1]) * 1000.0).toInt()
+                frames += car.stepFrames(maxOf(31, dtMs / 16))
                 car.injectGps(fixes[i].first.lat, fixes[i].first.lng, fixes[i].second, 12f)
-                frames += car.stepFrames(maxOf(32, dtMs / 16))
             }
+            frames += car.stepFrames(62)
             E2eAssertions.assertContinuousMotion(frames, maxSingleStepM = 0.85, minMovingFrames = 150, label = "F5-T1-01")
             E2eAssertions.assertRoadAligned(frames, curve, maxCrossTrackM = 4.0, label = "F5-T1-01")
         } finally {
@@ -820,9 +825,25 @@ class E2eFallbackHeadingTimingTest {
             frames += phone.stepFrames(60)
             val last = frames.last()
             val arrowErr = E2eGeo.metersBetween(last.arrowLat, last.arrowLon, fixes.last().first.lat, fixes.last().first.lng)
-            val camDist = E2eGeo.metersBetween(last.cameraLat, last.cameraLon, fixes.last().first.lat, fixes.last().first.lng)
+            val expectedCamPt = Viewport.forwardLookCenter(
+                Mercator.lonToX(fixes.last().first.lng),
+                Mercator.latToY(fixes.last().first.lat),
+                last.cameraZoom,
+                phone.mapView.height,
+                phone.mapView.renderer.pixelRatio,
+                last.cameraBearingDeg,
+                0.18 * (last.cameraPitchDeg / 38f).coerceIn(0f, 1f),
+            )
+            val camDist = E2eGeo.metersBetween(
+                last.cameraLat,
+                last.cameraLon,
+                Mercator.yToLat(expectedCamPt.y),
+                Mercator.xToLon(expectedCamPt.x),
+            )
             assertTrue(arrowErr <= 1.5, "F5-T2-01 arrow did not reach final 500ms fix: $arrowErr m")
-            assertTrue(camDist <= 40.0, "F5-T2-01 camera dropped overlapping follow(): dist=$camDist m")
+            assertTrue(camDist <= 3.0, "F5-T2-01 camera dropped overlapping follow(): forwardLook dist=$camDist m")
+            assertEquals(phone.mapView.width / 2f, last.arrowScreenX, 3f, "F5-T2-01 arrow X not centered")
+            assertEquals(phone.mapView.height * 0.68f, last.arrowScreenY, 3f, "F5-T2-01 arrow Y not at driving anchor")
             E2eAssertions.assertContinuousMotion(frames, maxSingleStepM = 0.65, minMovingFrames = 80, label = "F5-T2-01")
         } finally {
             phone.close()

@@ -412,11 +412,11 @@ class E2eActiveRouteAndFreeDriveTest {
         try {
             runBlocking { car.engine.repository.get(vtKey) }
             car.injectGps(fixes[0].first.lat, fixes[0].first.lng, fixes[0].second, 18f)
-            car.stepFrames(35)
+            car.stepFrames(144) // 2.3 s at 18 m/s matches 42 m spacing
             val frames = ArrayList<ReconstructedFrame>()
             for (i in 1 until fixes.size) {
                 car.injectGps(fixes[i].first.lat, fixes[i].first.lng, fixes[i].second, 18f)
-                val segFrames = car.stepFrames(125)
+                val segFrames = car.stepFrames(144)
                 E2eAssertions.assertMidpointFollowsCurveNotChord(segFrames, fixes[i - 1].first, fixes[i].first, road, "F2-T1-01 seg $i")
                 frames += segFrames
             }

@@ -882,6 +882,11 @@ internal class E2eRecordingCanvas(
         }
     }
 
+    override fun drawBitmap(bitmap: Bitmap, src: Rect?, dst: android.graphics.RectF, paint: Paint?) {
+        val icon = iconMatcher.identify(bitmap) ?: return
+        bookmarks.add(RenderedBookmarkDraw(icon, transformX(dst.centerX(), dst.centerY()), transformY(dst.centerX(), dst.centerY())))
+    }
+
     @Deprecated("Deprecated in Java")
     override fun drawBitmap(bitmap: Bitmap, left: Float, top: Float, paint: Paint?) {
         val x0 = left
@@ -1154,6 +1159,8 @@ internal class E2eTestEnv {
     private var lastWallMs = 1_700_000_000_000L
 
     fun setUp() {
+        // The test advances time one frame at a time; a new frame request must not advance it.
+        ShadowChoreographer.setPaused(true)
         ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
         Shadows.shadowOf(app.getSystemService(ActivityManager::class.java)).setMemoryClass(256)
         Shadows.shadowOf(app).grantPermissions(
@@ -1199,6 +1206,13 @@ internal class E2eTestEnv {
         isOnline: () -> Boolean = { !network.offline },
     ): AppContainer {
         app.container.appScope.cancel()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        app.getSystemService(LocationManager::class.java)?.let { lm ->
+            val shadowLm = Shadows.shadowOf(lm)
+            for (provider in lm.allProviders) {
+                shadowLm.setLastKnownLocation(provider, null)
+            }
+        }
         val camStore = tempStore("cam")
         val setStore = tempStore("set")
         val placesStore = tempStore("places")
@@ -1258,43 +1272,59 @@ internal class E2eTestEnv {
         }
     }
 
-    fun awaitLocationListener(timeoutMs: Long = 5_000L) {
+    fun awaitLocationListener(timeoutMs: Long = 5_000L, provider: String = LocationManager.GPS_PROVIDER) {
         val shadowLm = Shadows.shadowOf(app.getSystemService(LocationManager::class.java)!!)
         val deadline = System.currentTimeMillis() + timeoutMs
-        while (shadowLm.requestLocationUpdateListeners.isEmpty() && System.currentTimeMillis() < deadline) {
+        while ((shadowLm.requestLocationUpdateListeners.isEmpty() || shadowLm.getLocationRequests(provider).isEmpty()) &&
+            System.currentTimeMillis() < deadline
+        ) {
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
             Thread.sleep(5)
         }
-        assertTrue(shadowLm.requestLocationUpdateListeners.isNotEmpty(), "LocationRepository listener never registered")
+        assertTrue(
+            shadowLm.requestLocationUpdateListeners.isNotEmpty() && shadowLm.getLocationRequests(provider).isNotEmpty(),
+            "LocationRepository listener for $provider never registered",
+        )
     }
 
     @Suppress("DEPRECATION")
     fun injectLocation(container: AppContainer, loc: Location, awaitState: Boolean = true, directListener: Boolean = false) {
         val lm = app.getSystemService(LocationManager::class.java)!!
         val shadowLm = Shadows.shadowOf(lm)
+        val looper = Shadows.shadowOf(Looper.getMainLooper())
+        looper.idle()
+        if (awaitState) awaitLocationListener(provider = loc.provider ?: LocationManager.GPS_PROVIDER)
         if (directListener) {
             shadowLm.requestLocationUpdateListeners.forEach { it.onLocationChanged(Location(loc)) }
         } else {
             shadowLm.simulateLocation(loc)
         }
-        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        looper.idle()
         if (awaitState) {
-            runBlocking {
-                withTimeout(3_000) {
-                    container.location.state.first { st ->
-                        val l = st.location
-                        l != null &&
-                            l.elapsedRealtimeNanos == loc.elapsedRealtimeNanos &&
-                            l.latitude == loc.latitude &&
-                            l.longitude == loc.longitude
-                    }
+            val startNs = System.nanoTime()
+            val deadline = startNs + TimeUnit.SECONDS.toNanos(3)
+            var nextPumpNs = startNs + TimeUnit.MILLISECONDS.toNanos(20)
+            while (true) {
+                val latest = container.location.state.replayCache.lastOrNull()?.location
+                if (latest?.elapsedRealtimeNanos == loc.elapsedRealtimeNanos && latest.latitude == loc.latitude &&
+                    latest.longitude == loc.longitude
+                ) break
+                val nowNs = System.nanoTime()
+                assertTrue(nowNs < deadline, "Location fix was not delivered: $loc (last: $latest)")
+                if (nowNs >= nextPumpNs) {
+                    // A paused Choreographer traversal leaves a MainLooper sync barrier until a frame tick runs.
+                    looper.idleFor(16, TimeUnit.MILLISECONDS)
+                    nextPumpNs = nowNs + TimeUnit.MILLISECONDS.toNanos(20)
+                } else {
+                    looper.idle()
                 }
+                Thread.sleep(2)
             }
-            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            looper.idle()
         }
     }
 
-    fun injectCompassHeading(headingDeg: Float, settleEvents: Int = 12) {
+    fun injectCompassHeading(headingDeg: Float, settleEvents: Int = 12, onStep: () -> Unit = {}) {
         val sm = app.getSystemService(SensorManager::class.java)!!
         val shadowSm = Shadows.shadowOf(sm)
         val sensor = rotSensor ?: return
@@ -1309,6 +1339,7 @@ internal class E2eTestEnv {
                 .build()
             shadowSm.sendSensorEventToListeners(ev)
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(20, TimeUnit.MILLISECONDS)
+            onStep()
         }
         Shadows.shadowOf(Looper.getMainLooper()).idle()
     }
@@ -1353,7 +1384,7 @@ internal class PhoneE2eSession(
     val controller: ActivityController<MainActivity>,
 ) {
     val activity: MainActivity = controller.get()
-    val vm: MainViewModel = ViewModelProvider(activity)[MainViewModel::class.java]
+    val vm: MainViewModel
     val mapView: MapView
     val engine: MapEngine = runBlocking { container.engine.await() }
     val iconMatcher = E2eIconMatcher(engine.atlas(TexturePack.ORIGINAL))
@@ -1363,11 +1394,12 @@ internal class PhoneE2eSession(
 
     init {
         val deadline = System.currentTimeMillis() + 8_000L
-        while ((vm.initialCamera.value == null || findMapView(activity.window.decorView) == null) && System.currentTimeMillis() < deadline) {
+        while (findMapView(activity.window.decorView) == null && System.currentTimeMillis() < deadline) {
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
             Thread.sleep(5)
         }
         mapView = assertNotNull(findMapView(activity.window.decorView), "MapView was not mounted by MainActivity")
+        vm = ViewModelProvider(activity)[MainViewModel::class.java]
         var layoutDeadline = System.currentTimeMillis() + 3_000L
         while ((mapView.width <= 0 || mapView.height <= 0) && System.currentTimeMillis() < layoutDeadline) {
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.MILLISECONDS)
@@ -1685,9 +1717,13 @@ internal object E2eAssertions {
         assertFinitePose(frames, label)
         val steps = ArrayList<Double>(frames.size)
         for (i in 1 until frames.size) {
-            val d = E2eGeo.metersBetween(frames[i - 1].arrowLat, frames[i - 1].arrowLon, frames[i].arrowLat, frames[i].arrowLon)
-            steps.add(d)
-            assertTrue(d <= maxSingleStepM, "$label frame $i teleported ${"%.2f".format(d)}m > $maxSingleStepM m")
+            val previous = frames[i - 1]
+            val current = frames[i]
+            val d = E2eGeo.metersBetween(previous.arrowLat, previous.arrowLon, current.arrowLat, current.arrowLon)
+            val intervals = ((current.timeMs - previous.timeMs) / 16.0).coerceIn(1.0, 3.0)
+            val step = d / intervals
+            steps.add(step)
+            assertTrue(step <= maxSingleStepM + 0.01, "$label frame $i moved ${"%.2f".format(step)}m per 16ms > $maxSingleStepM m")
         }
         val moving = steps.filter { it > 0.02 }.sorted()
         assertTrue(

@@ -14,7 +14,9 @@ import app.minemaps.data.Camera
 import app.minemaps.data.SavedPlace
 import app.minemaps.engine.data.NetState
 import app.minemaps.engine.geo.LatLng
+import app.minemaps.engine.geo.Mercator
 import app.minemaps.engine.geo.TileKey
+import app.minemaps.engine.geo.Viewport
 import app.minemaps.engine.routing.RoadAlert
 import app.minemaps.engine.routing.RoadAlertKind
 import app.minemaps.location.LocationState
@@ -138,8 +140,9 @@ class E2ePairwiseAndScenariosTest {
 
             // Manual drag pan -> camera stays fixed while arrow glides slowly
             phone.dispatchDrag(540f, 960f, 220f, 0f)
-            val pannedCam = phone.mapView.camera()
             assertFalse(phone.vm.following.value)
+            env.stepVirtualMs(2000L) // Let fling settle before snapshotting camera
+            val pannedCam = phone.mapView.camera()
             phone.injectGps(lotFixes[1].first.lat, lotFixes[1].first.lng, lotFixes[1].second, 8f)
             val pannedFrames = phone.stepFrames(62)
             assertEquals(pannedCam.lat, phone.mapView.camera().lat, 1e-5)
@@ -150,8 +153,25 @@ class E2ePairwiseAndScenariosTest {
             phone.injectGps(lotFixes[2].first.lat, lotFixes[2].first.lng, lotFixes[2].second, 8f)
             val recenterFrames = phone.stepFrames(62)
             assertTrue(phone.vm.following.value)
-            val endCamDist = E2eGeo.metersBetween(recenterFrames.last().arrowLat, recenterFrames.last().arrowLon, recenterFrames.last().cameraLat, recenterFrames.last().cameraLon)
-            assertTrue(endCamDist < 40.0, "P02 recenter did not return camera to arrow ($endCamDist m)")
+            val endFrame = recenterFrames.last()
+            val expectedCamPt = Viewport.forwardLookCenter(
+                Mercator.lonToX(endFrame.arrowLon),
+                Mercator.latToY(endFrame.arrowLat),
+                endFrame.cameraZoom,
+                phone.mapView.height,
+                phone.mapView.renderer.pixelRatio,
+                endFrame.cameraBearingDeg,
+                0.18 * (endFrame.cameraPitchDeg / 38f).coerceIn(0f, 1f),
+            )
+            val endCamDist = E2eGeo.metersBetween(
+                Mercator.yToLat(expectedCamPt.y),
+                Mercator.xToLon(expectedCamPt.x),
+                endFrame.cameraLat,
+                endFrame.cameraLon,
+            )
+            assertTrue(endCamDist <= 3.0, "P02 recenter did not return camera to forwardLookCenter ($endCamDist m)")
+            assertEquals(phone.mapView.width / 2f, endFrame.arrowScreenX, 3f, "P02 recenter arrow X not centered")
+            assertEquals(phone.mapView.height * 0.68f, endFrame.arrowScreenY, 3f, "P02 recenter arrow Y not at driving anchor")
         } finally {
             phone.close()
         }
@@ -174,7 +194,6 @@ class E2ePairwiseAndScenariosTest {
             runBlocking { phone.engine.repository.get(vtKey) }
             phone.awaitTilesIdle()
             phone.injectGps(sampled[0].first.lat, sampled[0].first.lng, sampled[0].second, 8f)
-            phone.stepFrames(35)
 
             val schedule = listOf(
                 Triple(1, 500, 12f),
@@ -184,10 +203,11 @@ class E2ePairwiseAndScenariosTest {
             )
             val frames = ArrayList<ReconstructedFrame>()
             for ((idx, ms, spd) in schedule) {
+                frames += phone.stepFrames(maxOf(32, ms / 16))
                 val pt = sampled[minOf(sampled.lastIndex, idx)]
                 phone.injectGps(pt.first.lat, pt.first.lng, pt.second, spd)
-                frames += phone.stepFrames(maxOf(32, ms / 16))
             }
+            frames += phone.stepFrames(62)
             E2eAssertions.assertContinuousMotion(frames, maxSingleStepM = 1.1, minMovingFrames = 110, label = "P03")
             for (f in frames) {
                 val arrow = f.capture.arrow ?: continue
@@ -256,7 +276,7 @@ class E2ePairwiseAndScenariosTest {
             network.osrmResponseJson = OsrmRouteJsonBuilder.buildOsrmJson(routeB)
 
             phone.injectGps(routeA[1].lat, routeA[1].lng, 0f, 12f)
-            phone.stepFrames(62)
+            phone.stepFrames(95) // ~1.52 s so 108 m off-route move stays below 100 m/s teleport guard
             // Turn off route (> 85m East)
             phone.injectGps(offPt.lat, offPt.lng, 90f, 12f)
             val offFrames = phone.stepFrames(155) // 2.5 s late poll gap
@@ -449,7 +469,9 @@ class E2ePairwiseAndScenariosTest {
         val vtKey = E2eGeo.tileKeyAt(48.8566, 2.3522)
         val tiles = MvtRoadTileBuilder.buildTiles(listOf(vtKey), roads = listOf(MvtRoadTileBuilder.RoadSpec(ramp, "motorway", "A1")))
         val sampled = E2eGeo.samplePolylineAtMeters(ramp, stepM = 30.5) // 30.5 m/s = 110 km/h
-        val (bmList, bmMap) = env.createRefBookmarksAround(listOf(ramp[0], ramp[ramp.size / 2], ramp.last()), offsetM = 120.0)
+        val pt220 = E2eGeo.samplePolylineAtMeters(ramp, stepM = 220.0)[1]
+        val pt450 = E2eGeo.offsetPoint(pt220.first.lat, pt220.first.lng, 450.0, 0.0)
+        val (bmList, bmMap) = env.createRefBookmarksAround(listOf(ramp[0], ramp[ramp.size / 2], ramp.last(), pt220.first, pt450), offsetM = 120.0)
         val network = E2eMockNetwork(tiles = tiles.toMutableMap())
         val container = env.createContainer(network, Camera(ramp[0].lat, ramp[0].lng, 16.5), dynamicDrivingZoom = false, bookmarks = bmList)
         val car = CarE2eSession(env, container, bmMap)
@@ -468,16 +490,15 @@ class E2ePairwiseAndScenariosTest {
             }
 
             // Case A: 220 m away along curve (< 300 m, ~55 m/s < 100 m/s) -> glides smoothly along ramp
-            val pt220 = E2eGeo.samplePolylineAtMeters(ramp, stepM = 220.0)[1]
             car.injectGps(pt220.first.lat, pt220.first.lng, pt220.second, 30.5f)
             val catchUp = car.stepFrames(62)
             E2eAssertions.assertContinuousMotion(catchUp, maxSingleStepM = 5.0, minMovingFrames = 20, label = "P10 Case A 220m")
             E2eAssertions.assertRoadAligned(catchUp, ramp, maxCrossTrackM = 5.5, label = "P10 Case A 220m")
 
             // Case B: 450 m away (> 300 m teleport threshold) -> immediate snap
-            val pt450 = E2eGeo.offsetPoint(pt220.first.lat, pt220.first.lng, 450.0, 0.0)
             car.injectGps(pt450.lat, pt450.lng, 90f, 30.5f)
             val snap = car.stepFrames(3)
+            assertTrue(snap.isNotEmpty(), "P10 Case B 450m emitted no snap frame")
             assertTrue(E2eGeo.metersBetween(pt450.lat, pt450.lng, snap.last().arrowLat, snap.last().arrowLon) <= 3.5, "P10 Case B 450m failed immediate snap")
         } finally {
             car.close()
@@ -697,6 +718,7 @@ class E2ePairwiseAndScenariosTest {
             phone.dispatchDrag(540f, 960f, 200f, 0f)
             assertFalse(phone.vm.following.value)
             assertTrue(car.controller.following.value)
+            env.stepVirtualMs(2000L) // Let fling settle before snapshotting panned Phone camera
             val pannedPhoneCam = phone.mapView.camera()
 
             phone.injectGps(fixes[2].first.lat, fixes[2].first.lng, fixes[2].second, 12f)

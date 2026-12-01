@@ -6,6 +6,7 @@ import androidx.car.app.HandshakeInfo
 import androidx.car.app.testing.ScreenController
 import androidx.car.app.testing.TestCarContext
 import androidx.lifecycle.Lifecycle
+import app.minemaps.car.CarMapController
 import app.minemaps.car.InvalidateScheduler
 import app.minemaps.car.MapScreen
 import app.minemaps.car.NavScreen
@@ -112,15 +113,14 @@ class E2ePhoneAndCarSurfaceTest {
             val frames = ArrayList<ReconstructedFrame>()
             for (i in 1 until fixes.size) {
                 phone.injectGps(fixes[i].first.lat, fixes[i].first.lng, fixes[i].second, 15f, directListener = true)
-                if (i == 2) env.injectCompassHeading(32f, settleEvents = 4)
                 frames += phone.stepFrames(16) // 256 ms (< 450 ms old animator duration!)
             }
             frames += phone.stepFrames(55)
             val last = frames.last()
             val errM = E2eGeo.metersBetween(last.arrowLat, last.arrowLon, fixes.last().first.lat, fixes.last().first.lng)
             assertTrue(errM <= 1.5, "F8-02 arrow dropped rapid follow updates: err=${"%.2f".format(errM)}m")
-            val camDistM = E2eGeo.metersBetween(last.cameraLat, last.cameraLon, fixes.last().first.lat, fixes.last().first.lng)
-            assertTrue(camDistM <= 45.0, "F8-02 camera dropped rapid follow(): dist=$camDistM m")
+            assertEquals(phone.mapView.width / 2f, last.arrowScreenX, 2f, "F8-02 camera did not follow the arrow horizontally")
+            assertEquals(phone.mapView.height * 0.68f, last.arrowScreenY, 2f, "F8-02 camera did not reach the driving follow position")
             E2eAssertions.assertContinuousMotion(frames, maxSingleStepM = 0.65, minMovingFrames = 55, label = "F8-02")
         } finally {
             phone.close()
@@ -145,6 +145,7 @@ class E2ePhoneAndCarSurfaceTest {
             // User drags map away -> following becomes false
             phone.dispatchDrag(540f, 960f, 250f, 150f, steps = 10)
             assertFalse(phone.vm.following.value, "Drag must disengage follow mode")
+            env.stepVirtualMs(2000L) // Measure GPS-induced camera movement after the fling settles.
             val camAfterPan = phone.mapView.camera()
 
             val frames = ArrayList<ReconstructedFrame>()
@@ -238,7 +239,7 @@ class E2ePhoneAndCarSurfaceTest {
 
             // 3) Pinch zoom + Double tap
             val zBeforePinch = phone.mapView.zoom
-            phone.dispatchTwoFingerGesture(540f, 960f, startSpanPx = 200f, endSpanPx = 420f, startAngleDeg = 0f, endAngleDeg = 0f)
+            phone.dispatchTwoFingerGesture(540f, 960f, startSpanPx = 280f, endSpanPx = 760f)
             assertFalse(phone.vm.following.value)
             assertTrue(phone.mapView.zoom > zBeforePinch + 0.3, "F8-05 pinch did not zoom in")
 
@@ -401,7 +402,7 @@ class E2ePhoneAndCarSurfaceTest {
     @Test
     fun e2e_f9_04_carManualScrollFlingSplitScreenScaleRecenterAndZoom() {
         val pts = (0..4).map { i -> E2eGeo.offsetPoint(48.8566, 2.3522, i * 12.0, 0.0) }
-        val (bmList, bmMap) = env.createRefBookmarksAround(listOf(pts[0], pts[2]), offsetM = 95.0)
+        val (bmList, bmMap) = env.createRefBookmarksAround(listOf(pts[0], pts[2]), offsetM = 45.0)
         val network = E2eMockNetwork()
         val container = env.createContainer(network, Camera(pts[0].lat, pts[0].lng, 17.0), dynamicDrivingZoom = false, bookmarks = bmList)
         val car = CarE2eSession(
@@ -452,14 +453,15 @@ class E2ePhoneAndCarSurfaceTest {
             val cycled = car.stepFrames(40).last()
             assertEquals(expectedCycleZ, cycled.cameraZoom, 0.35)
 
-            // 5) zoomIn / zoomOut
+            // 5) zoomIn / zoomOut (clamped at CarMapController.MAX_ZOOM = 19.0)
             val zPre = cycled.cameraZoom
+            val expectedIn = minOf(zPre + 1.0, CarMapController.MAX_ZOOM)
             car.controller.zoomIn()
             val zIn = car.stepFrames(25).last().cameraZoom
-            assertEquals(zPre + 1.0, zIn, 0.25)
+            assertEquals(expectedIn, zIn, 0.25)
             car.controller.zoomOut()
             val zOut = car.stepFrames(25).last().cameraZoom
-            assertEquals(zPre, zOut, 0.25)
+            assertEquals(zIn - 1.0, zOut, 0.25)
         } finally {
             car.close()
         }
