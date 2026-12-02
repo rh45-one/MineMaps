@@ -764,10 +764,11 @@ class CarMapControllerGlidingTest {
     fun lhdAndRhdSplitScreenStableAreaCoherenceAndMidDriveSwitchUnderTilt() {
         val baseLat = 51.500
         val baseLon = -0.120
+        // Stop the replay well short of arrival; the first two legs are normal driving fixes.
         val route = listOf(
             offsetLatLon(baseLat, baseLon, 0.0, 0.0),
-            offsetLatLon(baseLat, baseLon, 60.0, 20.0),
-            offsetLatLon(baseLat, baseLon, 120.0, 60.0),
+            offsetLatLon(baseLat, baseLon, 13.0, 5.0),
+            offsetLatLon(baseLat, baseLon, 22.0, 14.0),
             offsetLatLon(baseLat, baseLon, 160.0, 120.0),
         )
         val c = createContainer(FakeCarNet(routePoints = route))
@@ -778,7 +779,7 @@ class CarMapControllerGlidingTest {
         h.injectGps(route[0].lat, route[0].lng, bearingDeg(route[0], route[1]), 14f)
         c.navigation.startNavigation(route.last().lat, route.last().lng, "Split")
         pumpUntil { c.navigation.activePlan.value != null }
-        advanceFrames(35)
+        advanceFrames(62)
 
         h.injectGps(route[1].lat, route[1].lng, bearingDeg(route[1], route[2]), 14f)
         advanceFrames(35)
@@ -795,7 +796,8 @@ class CarMapControllerGlidingTest {
         advanceFrames(40)
 
         val rhdFrames = h.surface.frames.subList(switchIdx, h.surface.frames.size)
-        assertTrue(rhdFrames.size >= 15)
+        val rhdPoses = rhdFrames.mapNotNull { frame -> frame.player?.let { LatLng(it.lat, it.lon) } }.distinct()
+        assertTrue(rhdPoses.size >= 15, "Expected at least 15 distinct glide positions after switching panes, got ${rhdPoses.size}")
         h.surface.frames.forEachIndexed { idx, f ->
             if (f.player != null) assertArrowToViewportCoherence(f, "split-lhd-rhd-$idx")
         }
