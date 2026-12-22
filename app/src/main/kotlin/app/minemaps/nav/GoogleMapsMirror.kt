@@ -2,15 +2,18 @@ package app.minemaps.nav
 
 import android.annotation.SuppressLint
 import android.app.Notification
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import app.minemaps.engine.routing.RoadAlertKind
 import app.minemaps.engine.routing.TurnDirection
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 data class MirroredNavInfo(
     val instruction: String,
@@ -27,67 +30,81 @@ data class MirroredAlertNotice(
     val reportedAtMs: Long = System.currentTimeMillis(),
 )
 
+data class GoogleMapsTrip(
+    val id: Long,
+    val info: MirroredNavInfo,
+    val following: Boolean? = null, // null until the offer is answered
+)
+
 object GoogleMapsMirror {
     const val GMAPS_PACKAGE = "com.google.android.apps.maps"
-    val active = MutableStateFlow<MirroredNavInfo?>(null)
+    private val currentTrip = MutableStateFlow<GoogleMapsTrip?>(null)
+    val trip = currentTrip.asStateFlow()
     val latestAlertNotice = MutableStateFlow<MirroredAlertNotice?>(null)
 
     private val lock = Any()
     private var activeKey: String? = null
-    private var dismissedSession = false
-    private var exitAction: android.app.PendingIntent? = null
+    private var lastTrip: GoogleMapsTrip? = null
+    private var nextTripId = 0L
+    private var exitAction: PendingIntent? = null
+    private var handoffUntil = 0L
 
-    /** Dismisses the mirrored Google Maps banner and triggers Google Maps' notification "Exit navigation" action if available. */
+    /** Stops an accepted trip and invokes its Google Maps exit action, if available. */
     fun dismissAndExitGoogleMaps() {
         val pending = synchronized(lock) {
-            val hadActive = active.value != null || exitAction != null
-            if (hadActive) dismissedSession = true
-            active.value = null
-            val p = exitAction
-            exitAction = null
-            p
+            handoffUntil = 0L
+            val current = lastTrip?.takeIf { it.following == true } ?: return
+            val stopped = current.copy(following = false)
+            lastTrip = stopped
+            if (currentTrip.value != null) currentTrip.value = stopped
+            exitAction.also { exitAction = null }
         }
-        if (pending != null) {
-            runCatching { pending.send() }
+        if (pending != null) runCatching { pending.send() }
+    }
+
+    internal fun expectHandoff() {
+        synchronized(lock) {
+            // shortcut: the launch intent has no trip ID; only associate the immediate navigation update.
+            handoffUntil = SystemClock.elapsedRealtime() + 30_000L
         }
     }
 
-    /** Clears the dismissed-session flag when the user explicitly starts a new navigation from MineMaps. */
-    fun resetDismissed() {
-        synchronized(lock) {
-            dismissedSession = false
-        }
+    internal fun answerOffer(id: Long, follow: Boolean, manual: Boolean = false): Boolean = synchronized(lock) {
+        val current = currentTrip.value ?: return false
+        if (current.id != id || current.following == true || (current.following != null && !manual)) return false
+        val answered = current.copy(following = follow)
+        lastTrip = answered
+        currentTrip.value = answered
+        true
     }
 
-    internal fun onNotificationUpdated(
-        info: MirroredNavInfo?,
-        exit: android.app.PendingIntent?,
-        key: String? = null,
-    ) {
+    internal fun onNotificationUpdated(info: MirroredNavInfo, exit: PendingIntent?, key: String? = null) {
         synchronized(lock) {
-            if (info == null) {
-                if (key == null || key == activeKey) {
-                    dismissedSession = false
-                    activeKey = null
-                    exitAction = null
-                    active.value = null
-                }
-                return
-            }
-            if (dismissedSession) return
+            val previous = lastTrip?.takeIf { key == activeKey }
+            val handedOff = handoffUntil > SystemClock.elapsedRealtime()
+            handoffUntil = 0L
+            val updated = GoogleMapsTrip(previous?.id ?: ++nextTripId, info, if (handedOff) true else previous?.following)
             activeKey = key
             exitAction = exit
-            active.value = info
+            lastTrip = updated
+            currentTrip.value = updated
         }
     }
 
     internal fun onNotificationCleared(key: String? = null) {
         synchronized(lock) {
             if (key != null && key != activeKey) return
-            dismissedSession = false
             activeKey = null
             exitAction = null
-            active.value = null
+            lastTrip = null
+            currentTrip.value = null
+        }
+    }
+
+    internal fun onListenerDisconnected() {
+        synchronized(lock) {
+            exitAction = null
+            currentTrip.value = null
         }
     }
 
@@ -197,6 +214,11 @@ class GoogleMapsNotificationService : NotificationListenerService() {
         refreshFromActive()
     }
 
+    override fun onListenerDisconnected() {
+        GoogleMapsMirror.onListenerDisconnected()
+        super.onListenerDisconnected()
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn?.packageName != GoogleMapsMirror.GMAPS_PACKAGE) return
         updateFrom(sbn)
@@ -253,7 +275,7 @@ class GoogleMapsNotificationService : NotificationListenerService() {
         GoogleMapsMirror.parseAlertNotice(title, text, sub, big)?.let {
             GoogleMapsMirror.latestAlertNotice.value = it
         }
-        if (!isNavigationCategory(n)) {
+        if (!sbn.isOngoing || !isNavigationCategory(n)) {
             GoogleMapsMirror.onNotificationCleared(sbn.key)
             return false
         }

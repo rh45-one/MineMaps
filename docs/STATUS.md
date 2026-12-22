@@ -65,6 +65,11 @@
   displays; the free-drive replay also included a large location jump and stationary jitter.
   Recordings: `/tmp/mm/glide/final-{free,route}-{phone,dhu}.mp4`. No physical vehicle was used.
 
+### Continuing Google Maps navigation (Windows, 2026-12-23)
+
+- On the API 36 phone emulator with Google Maps, verified that opening MineMaps during a trip offers to follow it, No remains in effect when switching apps, the phone button starts showing live turns and ETA, and stopping and restarting the same destination offers again. Also verified that the existing Google Maps handoff from MineMaps keeps its locally calculated route without showing another offer. No app crash was recorded in the smoke test.
+- Android Auto Yes/No actions are covered in Robolectric. The emulator has only the Android Auto stub, so the dashboard flow was not verified on the DHU or a physical head unit.
+
 ## Stability campaign (emulator + DHU)
 
 Evidence outside the repo in `~/mm-qa/SUMMARY.md`. On the final build, with 0 app crashes and 0 ANRs:
@@ -205,6 +210,7 @@ Car draw (software canvas, 800x400 surface): about 2.5 ms per frame.
 - English label mode transliterates names that have no Latin-script tag with ICU, which needs Android 10+ (API 29); on Android 8-9 such names stay in their local script. ICU output is phonetic (e.g. Arabic without vowels), not an official romanisation.
 - The car screen shows no OpenStreetMap/OpenMapTiles attribution; the phone shows it at start, behind an (i) button, in Settings and on the Licences screen.
 
+- Google Maps Assisted offers ongoing Google Maps navigation on phone and Android Auto, with one shared answer per observed trip and a manual button on the phone map. When a trip starts in Google Maps, MineMaps can show its turns and ETA; the notification does not provide route geometry. Trip recognition depends on Notification Access and on Google Maps posting and ending its navigation notification; the decision is held while the MineMaps process is running.
 - No Android Auto `NavigationManager` guidance session, by design: while MineMaps calculates routes and shows turn-by-turn banners (Stage 13), the car app declares the `NAVIGATION` category only to get the map slot and layouts, never calls `NavigationManager.navigationStarted` (so other apps' guidance is not suppressed), and is therefore sideload-only (not Play-compliant).
 - The `androidx.car.app.action.NAVIGATE` handling is covered by JVM tests; the host-to-service delivery was not reproduced on the DHU (no adb entry point; voice assistant not available on the emulator).
 - Vector data is z14 and is overzoomed to the block grid, so building footprints are simplified; tunnels and trams are hidden.

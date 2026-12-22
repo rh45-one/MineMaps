@@ -22,6 +22,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -65,6 +66,11 @@ class GoogleMapsMirrorTest {
         runCatching { context.unregisterReceiver(receiver) }
         GoogleMapsMirror.onNotificationCleared()
         GoogleMapsMirror.latestAlertNotice.value = null
+    }
+
+    private fun followTrip() {
+        val trip = assertNotNull(GoogleMapsMirror.trip.value)
+        assertTrue(GoogleMapsMirror.answerOffer(trip.id, follow = true))
     }
 
     private fun pi(action: String, reqCode: Int): PendingIntent =
@@ -154,7 +160,7 @@ class GoogleMapsMirrorTest {
         service.onNotificationPosted(timeline)
         service.onNotificationPosted(drivingStatus)
 
-        assertNull(GoogleMapsMirror.active.value)
+        assertNull(GoogleMapsMirror.trip.value?.info)
 
         GoogleMapsMirror.dismissAndExitGoogleMaps()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
@@ -171,7 +177,7 @@ class GoogleMapsMirrorTest {
             ),
         )
         service.onNotificationPosted(realNav)
-        val active = assertNotNull(GoogleMapsMirror.active.value)
+        val active = assertNotNull(GoogleMapsMirror.trip.value?.info)
         assertEquals("250 m", active.distanceText)
         assertEquals("Turn right", active.instruction)
     }
@@ -213,9 +219,10 @@ class GoogleMapsMirrorTest {
         service.onNotificationPosted(shareSbn)
         service.onNotificationPosted(aaSbn)
 
-        val active = assertNotNull(GoogleMapsMirror.active.value)
+        val active = assertNotNull(GoogleMapsMirror.trip.value?.info)
         assertEquals("Turn right", active.instruction)
 
+        followTrip()
         GoogleMapsMirror.dismissAndExitGoogleMaps()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertEquals(listOf(ACTION_NAV_EXIT), firedActions)
@@ -238,12 +245,12 @@ class GoogleMapsMirrorTest {
         )
 
         service.onNotificationPosted(navSbn)
-        assertNotNull(GoogleMapsMirror.active.value)
+        followTrip()
 
         GoogleMapsMirror.dismissAndExitGoogleMaps()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
 
-        assertNull(GoogleMapsMirror.active.value)
+        assertEquals(false, GoogleMapsMirror.trip.value?.following)
         assertTrue(firedActions.isEmpty(), "Must not fall back to first action or match 'Add stop'")
     }
 
@@ -263,7 +270,7 @@ class GoogleMapsMirrorTest {
             ),
         )
         service.onNotificationPosted(frSbn)
-        val frActive = assertNotNull(GoogleMapsMirror.active.value)
+        val frActive = assertNotNull(GoogleMapsMirror.trip.value?.info)
         assertEquals("Tourner à droite", frActive.instruction)
 
         val noDistSbn = makeSbn(
@@ -277,9 +284,10 @@ class GoogleMapsMirrorTest {
             ),
         )
         service.onNotificationPosted(noDistSbn)
-        val noDistActive = assertNotNull(GoogleMapsMirror.active.value)
+        val noDistActive = assertNotNull(GoogleMapsMirror.trip.value?.info)
         assertEquals("Head north \u2013 Toward 5th Ave", noDistActive.instruction)
 
+        followTrip()
         GoogleMapsMirror.dismissAndExitGoogleMaps()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertEquals(listOf(ACTION_FR_EXIT), firedActions)
@@ -312,12 +320,13 @@ class GoogleMapsMirrorTest {
         service.onNotificationPosted(navSbn)
         service.onNotificationPosted(otherSbn)
         service.onNotificationRemoved(otherSbn)
-        assertNotNull(GoogleMapsMirror.active.value)
+        assertNotNull(GoogleMapsMirror.trip.value?.info)
 
-        // Dismiss active nav
+        // Stop an accepted trip
+        followTrip()
         GoogleMapsMirror.dismissAndExitGoogleMaps()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
-        assertNull(GoogleMapsMirror.active.value)
+        assertEquals(false, GoogleMapsMirror.trip.value?.following)
         assertEquals(listOf(ACTION_NAV_EXIT), firedActions)
 
         // Posting and removing unrelated notification must NOT reset dismissedSession
@@ -334,7 +343,7 @@ class GoogleMapsMirrorTest {
                 ),
             ),
         )
-        assertNull(GoogleMapsMirror.active.value, "Dismissed session must stay suppressed after unrelated removal")
+        assertEquals(false, GoogleMapsMirror.trip.value?.following, "Unrelated removal must not reopen the offer")
 
         // Removing the actual dismissed nav notification resets the session cleanly
         service.onNotificationRemoved(navSbn)
@@ -349,7 +358,7 @@ class GoogleMapsMirrorTest {
                 ),
             ),
         )
-        val resumed = assertNotNull(GoogleMapsMirror.active.value)
+        val resumed = assertNotNull(GoogleMapsMirror.trip.value?.info)
         assertEquals("Keep left", resumed.instruction)
     }
 
@@ -365,7 +374,7 @@ class GoogleMapsMirrorTest {
             ),
         )
         service.onNotificationPosted(navSbn)
-        assertNotNull(GoogleMapsMirror.active.value)
+        assertNotNull(GoogleMapsMirror.trip.value?.info)
 
         val aaNotice = makeSbn(
             1,
@@ -377,7 +386,7 @@ class GoogleMapsMirrorTest {
             ),
         )
         service.onNotificationPosted(aaNotice)
-        assertNull(GoogleMapsMirror.active.value)
+        assertNull(GoogleMapsMirror.trip.value?.info)
 
         val nextNav = makeSbn(
             1,
@@ -389,7 +398,7 @@ class GoogleMapsMirrorTest {
             ),
         )
         service.onNotificationPosted(nextNav)
-        val active = assertNotNull(GoogleMapsMirror.active.value)
+        val active = assertNotNull(GoogleMapsMirror.trip.value?.info)
         assertEquals("Turn left", active.instruction)
     }
 
@@ -418,7 +427,7 @@ class GoogleMapsMirrorTest {
 
         service.onNotificationPosted(summary)
         service.onNotificationPosted(otherPkg)
-        assertNull(GoogleMapsMirror.active.value)
+        assertNull(GoogleMapsMirror.trip.value?.info)
 
         // refreshFromNotifications must scan past unrelated Google Maps notifications to find nav + alerts
         val unrelatedFirst = makeSbn(
@@ -449,9 +458,62 @@ class GoogleMapsMirrorTest {
         )
 
         service.refreshFromNotifications(arrayOf(otherPkg, unrelatedFirst, navSecond, alertThird))
-        val active = assertNotNull(GoogleMapsMirror.active.value)
+        val active = assertNotNull(GoogleMapsMirror.trip.value?.info)
         assertEquals("Turn left", active.instruction)
         assertNotNull(GoogleMapsMirror.latestAlertNotice.value)
+    }
+
+    @Test
+    fun decliningKeepsGoogleMapsRunningAndManualAcceptanceUsesLatestDirections() {
+        val exit = pi(ACTION_NAV_EXIT, 51)
+        fun post(distance: String) = service.onNotificationPosted(makeSbn(1, buildNotification(
+            distance, "Turn left", category = Notification.CATEGORY_NAVIGATION, ongoing = true,
+            actions = listOf("Exit" to exit),
+        )))
+        post("250 m")
+        val id = assertNotNull(GoogleMapsMirror.trip.value).id
+        assertTrue(GoogleMapsMirror.answerOffer(id, follow = false))
+        post("150 m")
+        assertEquals(id, GoogleMapsMirror.trip.value?.id)
+        assertEquals(false, GoogleMapsMirror.trip.value?.following)
+        assertFalse(GoogleMapsMirror.answerOffer(id, follow = true), "A stale prompt cannot override No")
+        assertTrue(GoogleMapsMirror.answerOffer(id, follow = true, manual = true))
+        assertEquals(true, GoogleMapsMirror.trip.value?.following)
+        assertEquals("150 m", GoogleMapsMirror.trip.value?.info?.distanceText)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(firedActions.isEmpty())
+    }
+
+    @Test
+    fun reconnectPreservesDecisionButStoppingAndRestartingSameNotificationOffersAgain() {
+        val nav = makeSbn(1, buildNotification("250 m", "Turn left", category = Notification.CATEGORY_NAVIGATION, ongoing = true))
+        service.refreshFromNotifications(arrayOf(nav))
+        val id = assertNotNull(GoogleMapsMirror.trip.value).id
+        assertTrue(GoogleMapsMirror.answerOffer(id, follow = false))
+        service.onListenerDisconnected()
+        assertNull(GoogleMapsMirror.trip.value)
+        service.refreshFromNotifications(arrayOf(nav))
+        assertEquals(id, GoogleMapsMirror.trip.value?.id)
+        assertEquals(false, GoogleMapsMirror.trip.value?.following)
+
+        service.onNotificationRemoved(nav)
+        assertNull(GoogleMapsMirror.trip.value)
+        service.onNotificationPosted(nav)
+        val restarted = assertNotNull(GoogleMapsMirror.trip.value)
+        assertTrue(restarted.id != id)
+        assertNull(restarted.following)
+        assertFalse(GoogleMapsMirror.answerOffer(id, follow = true, manual = true))
+    }
+
+    @Test
+    fun launchingFromMineMapsFollowsTheHandoffWithoutAnOffer() {
+        val nav = makeSbn(1, buildNotification("250 m", "Turn left", category = Notification.CATEGORY_NAVIGATION, ongoing = true))
+        GoogleMapsMirror.expectHandoff()
+        service.onNotificationPosted(nav)
+        assertEquals(true, GoogleMapsMirror.trip.value?.following)
+        service.onNotificationRemoved(nav)
+        service.onNotificationPosted(nav)
+        assertNull(assertNotNull(GoogleMapsMirror.trip.value).following)
     }
 
     private companion object {

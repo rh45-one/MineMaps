@@ -12,12 +12,18 @@ import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ApplicationProvider
 import app.minemaps.car.CarMapActions
 import app.minemaps.car.CarHostCapabilities
+import app.minemaps.car.GoogleMapsOfferScreen
 import app.minemaps.car.InvalidateScheduler
 import app.minemaps.car.MapScreen
+import app.minemaps.data.AppLanguage
 import app.minemaps.data.SavedPlace
 import app.minemaps.engine.data.NetState
 import app.minemaps.location.LocationState
 import app.minemaps.location.LocationStatus
+import app.minemaps.nav.GoogleMapsMirror
+import app.minemaps.nav.MirroredNavInfo
+import app.minemaps.engine.routing.TurnDirection
+import app.minemaps.ui.AppStrings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.junit.Test
@@ -212,6 +218,34 @@ class MapScreenTest {
         assertEquals(1, actions.toggled)
         assertEquals(1, actions.trafficToggled)
         assertEquals(1, actions.alertsToggled)
+    }
+
+    @Test
+    fun googleMapsOfferProvidesTwoDrivingActionsAndSharesTheDecision() {
+        val ctx = TestCarContext.createCarContext(ApplicationProvider.getApplicationContext())
+        ctx.updateHandshakeInfo(HandshakeInfo("test", 1))
+        val strings = AppStrings.forLanguage(AppLanguage.ENGLISH)
+        val done = object : androidx.car.app.OnDoneCallback {
+            override fun onSuccess(response: androidx.car.app.serialization.Bundleable?) {}
+            override fun onFailure(response: androidx.car.app.serialization.Bundleable) { error("Click failed") }
+        }
+        val info = MirroredNavInfo("Turn right", "250 m", "5 min", TurnDirection.RIGHT)
+        try {
+            GoogleMapsMirror.onNotificationCleared()
+            for ((button, follow) in listOf(strings.yes to true, strings.no to false)) {
+                GoogleMapsMirror.onNotificationUpdated(info, null)
+                val id = requireNotNull(GoogleMapsMirror.trip.value).id
+                val screen = GoogleMapsOfferScreen(ctx, strings) { GoogleMapsMirror.answerOffer(id, it) }
+                val template = screen.onGetTemplate()
+                assertEquals(strings.continueGoogleMapsTitle, template.message.toString())
+                assertEquals(listOf(strings.yes, strings.no), template.actions.map { it.title.toString() })
+                template.actions.single { it.title.toString() == button }.onClickDelegate!!.sendClick(done)
+                assertEquals(follow, GoogleMapsMirror.trip.value?.following)
+                GoogleMapsMirror.onNotificationCleared()
+            }
+        } finally {
+            GoogleMapsMirror.onNotificationCleared()
+        }
     }
 
     @Test

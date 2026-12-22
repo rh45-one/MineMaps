@@ -59,13 +59,24 @@ class NavigationController(
     private var routeJob: Job? = null
     private var lastRerouteMs = 0L
 
+    val googleMapsTrip: StateFlow<GoogleMapsTrip?> = combine(settings.settings, GoogleMapsMirror.trip) { s, trip ->
+        trip.takeIf { s.navigationMode == NavigationMode.GOOGLE_ASSISTED && s.mirrorGoogleMaps }
+    }.stateIn(scope, SharingStarted.Eagerly, null)
+
+    fun answerGoogleMapsOffer(id: Long, follow: Boolean, manual: Boolean = false): Boolean {
+        if (googleMapsTrip.value?.id != id || !GoogleMapsMirror.answerOffer(id, follow, manual)) return false
+        if (follow) clearLocalRoute()
+        return true
+    }
+
     val bannerState: StateFlow<ActiveBannerState?> = combine(
         settings.settings,
         activePlan,
         progress,
         destinationName,
-        GoogleMapsMirror.active,
-    ) { s, plan, prog, destName, mirrored ->
+        googleMapsTrip,
+    ) { s, plan, prog, destName, trip ->
+        val mirrored = trip?.takeIf { it.following == true }?.info
         if (s.navigationMode == NavigationMode.OFF) return@combine null
         if (s.navigationMode == NavigationMode.GOOGLE_ASSISTED && s.mirrorGoogleMaps && mirrored != null) {
             return@combine ActiveBannerState(
@@ -122,7 +133,6 @@ class NavigationController(
 
     fun startNavigation(toLat: Double, toLon: Double, title: String, silentReroute: Boolean = false) {
         if (!toLat.isFinite() || !toLon.isFinite() || toLat !in -90.0..90.0 || toLon !in -180.0..180.0) return
-        if (!silentReroute) GoogleMapsMirror.resetDismissed()
         routeJob?.cancel()
         routeJob = scope.launch {
             val s = settings.settings.first()
@@ -158,6 +168,11 @@ class NavigationController(
     }
 
     fun stop() {
+        clearLocalRoute()
+        GoogleMapsMirror.dismissAndExitGoogleMaps()
+    }
+
+    private fun clearLocalRoute() {
         routeJob?.cancel()
         routeJob = null
         loading.value = false
@@ -165,7 +180,6 @@ class NavigationController(
         progress.value = null
         destination.value = null
         destinationName.value = ""
-        GoogleMapsMirror.dismissAndExitGoogleMaps()
     }
 
     /** Launches Google Maps turn-by-turn navigation on the phone (and simultaneously calculates the in-app block route). */
@@ -174,7 +188,9 @@ class NavigationController(
         val uri = "google.navigation:q=$lat,$lon".toUri()
         val gmapsIntent = Intent(Intent.ACTION_VIEW, uri).setPackage(GoogleMapsMirror.GMAPS_PACKAGE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val fallbackIntent = Intent(Intent.ACTION_VIEW, "geo:$lat,$lon?q=$lat,$lon(${android.net.Uri.encode(title)})".toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { context.startActivity(gmapsIntent) }.onFailure {
+        runCatching { context.startActivity(gmapsIntent) }.onSuccess {
+            GoogleMapsMirror.expectHandoff()
+        }.onFailure {
             runCatching { context.startActivity(fallbackIntent) }.onFailure {
                 messages.tryEmit("Google Maps is not installed on this device")
             }

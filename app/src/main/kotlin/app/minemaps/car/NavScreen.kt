@@ -102,18 +102,16 @@ class NavScreen(
 
     private fun message(permission: Boolean): Pair<String, String?>? {
         val str = strings()
-        return when {
-            !permission -> str.locationPermissionCarMessage to null
-            net == NetState.OFFLINE -> str.offlineShowingCached to null
-            location.status == LocationStatus.DISABLED -> str.locationIsOff to null
-            navBanner != null -> {
-                val b = navBanner!!
-                val title = if (b.distanceText.isNotBlank()) "${b.distanceText} \u00b7 ${b.instruction}" else b.instruction
-                val sub = listOf(b.etaText, b.providerLabel).filter { it.isNotBlank() }.joinToString(" \u00b7 ").ifBlank { null }
-                title to sub
-            }
-            else -> null
+        val banner = navBanner
+        if (banner?.mirroredFromGoogle != true) {
+            if (!permission) return str.locationPermissionCarMessage to null
+            if (net == NetState.OFFLINE) return str.offlineShowingCached to null
+            if (location.status == LocationStatus.DISABLED) return str.locationIsOff to null
         }
+        if (banner == null) return null
+        val title = if (banner.distanceText.isNotBlank()) "${banner.distanceText} \u00b7 ${banner.instruction}" else banner.instruction
+        val sub = listOf(banner.etaText, banner.providerLabel).filter { it.isNotBlank() }.joinToString(" \u00b7 ").ifBlank { null }
+        return title to sub
     }
 
     private fun key(): List<Any?> = hasPermission().let { listOf(it, message(it), following, streets, traffic, roadAlerts, appLanguage) }

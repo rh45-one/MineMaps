@@ -366,8 +366,6 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
         container.settings.setNavigationMode(v)
         if (v == app.minemaps.data.NavigationMode.OFF) {
             container.navigation.stop()
-        } else {
-            app.minemaps.nav.GoogleMapsMirror.resetDismissed()
         }
     }
 

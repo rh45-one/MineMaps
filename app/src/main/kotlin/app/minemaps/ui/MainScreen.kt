@@ -174,6 +174,14 @@ fun MineMapsRoot(vm: MainViewModel, container: AppContainer, applyBars: (Boolean
 @Composable
 private fun MainContent(vm: MainViewModel, container: AppContainer, engine: MapEngine, initial: Camera, settings: Settings, dark: Boolean) {
     val screen by vm.screen.collectAsStateWithLifecycle()
+    val navigation = container.navigation
+    val googleTrip by navigation.googleMapsTrip.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)
+    val followGoogleMaps: (Long, Boolean) -> Unit = { id, manual ->
+        if (navigation.answerGoogleMapsOffer(id, follow = true, manual = manual)) {
+            vm.following.value = true
+            vm.screen.value = Screen.MAP
+        }
+    }
     val saved by vm.savedPlaces.collectAsStateWithLifecycle()
     val cacheSize by vm.cacheSize.collectAsStateWithLifecycle()
     val oflText by produceState("") {
@@ -251,7 +259,15 @@ private fun MainContent(vm: MainViewModel, container: AppContainer, engine: MapE
         }
     }
     Box(Modifier.fillMaxSize()) {
-        MapScreen(vm, container, engine, initial, settings, dark, mapController, isMapVisible = screen == Screen.MAP)
+        MapScreen(vm, container, engine, initial, settings, dark, mapController, isMapVisible = screen == Screen.MAP) {
+            googleTrip?.let { trip ->
+                McButton(
+                    onClick = { followGoogleMaps(trip.id, true) },
+                    enabled = trip.following != true,
+                    fullWidth = true,
+                ) { Text(if (trip.following == true) S.followingGoogleMaps else S.continueGoogleMapsAction) }
+            }
+        }
         when (screen) {
             Screen.MAP -> {}
             Screen.SAVED -> SavedPlacesScreen(
@@ -355,6 +371,15 @@ private fun MainContent(vm: MainViewModel, container: AppContainer, engine: MapE
                 runCatching { ctx.startActivity(app.minemaps.update.UpdateInstaller.unknownSourcesIntent(ctx)) }
             },
         )
+    } else if (packUi is PackUi.Idle && !showInclude) {
+        googleTrip?.takeIf { it.following == null }?.let { trip ->
+            val strings = S
+            val decline = { navigation.answerGoogleMapsOffer(trip.id, follow = false); Unit }
+            McDialog(strings.continueGoogleMapsTitle, onDismiss = decline, buttons = {
+                McButton(decline) { Text(strings.no) }
+                McButton({ followGoogleMaps(trip.id, false) }, variant = McVariant.PRIMARY) { Text(strings.yes) }
+            }) { }
+        }
     }
     scope.hashCode()
 }
@@ -375,6 +400,7 @@ private fun MapScreen(
     dark: Boolean,
     controller: MapController,
     isMapVisible: Boolean,
+    googleMapsButton: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current.density
@@ -702,9 +728,11 @@ private fun MapScreen(
             }
         }
         val banners: @Composable () -> Unit = {
+            googleMapsButton()
             navBanner?.let { b ->
                 ActiveNavBanner(
                     b,
+                    hasSteps = activePlan?.steps?.isNotEmpty() == true,
                     onStop = {
                         showDirectionsDialog = false
                         container.navigation.stop()

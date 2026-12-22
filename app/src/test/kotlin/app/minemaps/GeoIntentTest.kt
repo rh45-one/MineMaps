@@ -123,22 +123,14 @@ class GeoIntentTest {
 
     @Test
     fun googleMapsMirrorDismissWhenIdleDoesNotSilenceFutureSessions() {
-        app.minemaps.nav.GoogleMapsMirror.onNotificationCleared()
-        // Calling dismissAndExitGoogleMaps() when no Google Maps notification is active must not set dismissedSession
-        app.minemaps.nav.GoogleMapsMirror.dismissAndExitGoogleMaps()
+        val mirror = app.minemaps.nav.GoogleMapsMirror
+        mirror.onNotificationCleared()
+        mirror.dismissAndExitGoogleMaps()
         val info = app.minemaps.nav.MirroredNavInfo("Turn left", "200 m", "5 min", app.minemaps.engine.routing.TurnDirection.LEFT)
-        app.minemaps.nav.GoogleMapsMirror.onNotificationUpdated(info, null)
-        assertEquals(info, app.minemaps.nav.GoogleMapsMirror.active.value)
-        // Dismissing while active suppresses updates for that session until cleared
-        app.minemaps.nav.GoogleMapsMirror.dismissAndExitGoogleMaps()
-        assertNull(app.minemaps.nav.GoogleMapsMirror.active.value)
-        app.minemaps.nav.GoogleMapsMirror.onNotificationUpdated(info, null)
-        assertNull(app.minemaps.nav.GoogleMapsMirror.active.value)
-        // Clearing resets for the next session
-        app.minemaps.nav.GoogleMapsMirror.onNotificationCleared()
-        app.minemaps.nav.GoogleMapsMirror.onNotificationUpdated(info, null)
-        assertEquals(info, app.minemaps.nav.GoogleMapsMirror.active.value)
-        app.minemaps.nav.GoogleMapsMirror.onNotificationCleared()
+        mirror.onNotificationUpdated(info, null)
+        assertEquals(info, mirror.trip.value?.info)
+        assertNull(mirror.trip.value?.following)
+        mirror.onNotificationCleared()
     }
 }
 

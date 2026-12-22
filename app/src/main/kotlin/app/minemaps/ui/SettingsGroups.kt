@@ -172,7 +172,13 @@ fun NavigationGroup(
 }
 
 @Composable
-fun ActiveNavBanner(banner: ActiveBannerState, onStop: () -> Unit, onClick: () -> Unit = {}, modifier: Modifier = Modifier) {
+fun ActiveNavBanner(
+    banner: ActiveBannerState,
+    hasSteps: Boolean,
+    onStop: () -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val c = Mc.colors
     val s = S
     val glyph = when (banner.direction) {
@@ -191,7 +197,8 @@ fun ActiveNavBanner(banner: ActiveBannerState, onStop: () -> Unit, onClick: () -
         Column(Modifier.weight(1f)) {
             val head = if (banner.distanceText.isNotBlank()) "${banner.distanceText} \u00b7 ${banner.instruction}" else banner.instruction
             Text(head, style = MaterialTheme.typography.bodyLarge, color = c.text, maxLines = 2)
-            val sub = listOf(banner.etaText, banner.providerLabel, s.tapForSteps).filter { it.isNotBlank() }.joinToString(" \u00b7 ")
+            val stepsHint = if (hasSteps) s.tapForSteps else ""
+            val sub = listOf(banner.etaText, banner.providerLabel, stepsHint).filter { it.isNotBlank() }.joinToString(" \u00b7 ")
             if (sub.isNotBlank()) Text(sub, style = MaterialTheme.typography.bodySmall, color = c.greenHighlight, maxLines = 1)
         }
         McGlyphButton(Glyph.CLOSE, onStop, size = 44.dp)
